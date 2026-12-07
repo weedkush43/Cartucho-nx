@@ -771,7 +771,7 @@ void XciFlowActivity::initAmbientGlowTexture() {
     m_ambientGlowTex.loadFromPixels(app().gpu(), app().renderer(), pixels.data(), S, S);
 
     // Cartucho-nx: the console the cartridge is inserted into
-    if (m_consoleTex.loadFromFile(app().gpu(), app().renderer(), "romfs:/xciflow/switch_oled.png", 0)) {
+    if (m_consoleTex.loadFromFile(app().gpu(), app().renderer(), "romfs:/icons/xciflow_switch_oled.png", 0)) {
         m_slotView.setConsoleTexture(&m_consoleTex);
     }
     pollJoyConColors();

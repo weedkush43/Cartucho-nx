@@ -14,7 +14,8 @@ constexpr float kCartHalfW = 142.f;
 constexpr float kCartHalfH = 198.f;
 constexpr float kIconHalf = 142.f;
 constexpr float kInsertScale = 0.97f;
-constexpr float kSubmergedRatio = 0.62f; // Cartucho-nx: deeper into the top reader
+constexpr float kSubmergedRatio = 0.80f; // Cartucho-nx: almost fully inside the top reader
+constexpr float kFlyPhase = 0.62f;       // Cartucho-nx: first 62% of insertion = flight to the reader
 
 struct Mat4 {
     float m[16]{};
@@ -107,7 +108,14 @@ struct ItemPose {
     float alpha = 1.f;
 };
 
-ItemPose computePose(float d, ArtStyle style, float insertDepth, float descentDeltaY, bool isSlotItem) {
+struct InsertPath {
+    float x = 0.f;       // world X above the reader
+    float hoverY = 0.f;  // world Y hovering just above the reader
+    float finalY = 0.f;  // world Y when seated
+    float scale = 1.f;   // scale that matches the reader width
+};
+
+ItemPose computePose(float d, ArtStyle style, float insertDepth, const InsertPath* path, bool isSlotItem) {
     ItemPose p;
     const float ad = std::abs(d);
     const float sign = (d < 0.f) ? -1.f : 1.f;
@@ -125,11 +133,17 @@ ItemPose computePose(float d, ArtStyle style, float insertDepth, float descentDe
         p.rotYDeg = -sign * (42.f * sideMix + 6.f * std::min(ad - 1.f, 2.f) * (ad > 1.f ? 1.f : 0.f));
         p.scale = 1.0f - 0.15f * sideMix - 0.04f * std::max(0.f, ad - 1.f);
 
-        if (isSlotItem && insertDepth > 0.0005f) {
-            // Smoothly lowers ONLY the slot-owning cartridge to exact half-height insertion
-            p.y += descentDeltaY * insertDepth;
-            const float clamped = std::clamp(insertDepth, 0.f, 1.f);
-            p.scale *= (1.0f - (1.0f - kInsertScale) * clamped);
+        if (isSlotItem && insertDepth > 0.0005f && path) {
+            // Cartucho-nx: fly to the top-right reader of the console, shrink to its size,
+            // then slide straight down into it like a real cartridge.
+            const float fly = smoothstep(0.f, 1.f, std::clamp(insertDepth / kFlyPhase, 0.f, 1.f));
+            p.x += (path->x - p.x) * fly;
+            p.scale += (path->scale - p.scale) * fly;
+            p.y = kBaseY + (path->hoverY - kBaseY) * fly;
+            if (insertDepth > kFlyPhase) {
+                const float t = (insertDepth - kFlyPhase) / (1.f - kFlyPhase);
+                p.y = path->hoverY + (path->finalY - path->hoverY) * t;
+            }
         }
     } else {
         // Crisp rounded square icons in the same balanced 3D perspective.
@@ -218,13 +232,19 @@ void FlowCarousel::draw(nxui::Renderer& r,
 
     const CartridgeSlotView::Layout slotLayout = computeSlotLayout(screenW, screenH);
 
-    // Mathematically couple cartridge vertical descent to slotLayout.cutY so that at
-    // insertDepth == 1.0 exactly kSubmergedRatio (~47%) of cartridge height is clipped
-    // cleanly below the inner slot mouth, leaving the red header + upper half of cover art.
-    const float targetTopY = slotLayout.cutY - (1.f - kSubmergedRatio) * insertedCartH;
-    const float targetMidY = targetTopY + 0.5f * insertedCartH;
-    const float insertedWorldY = (screenH * 0.5f - targetMidY) / projScale;
-    const float descentDeltaY = insertedWorldY - kBaseY;
+    // Cartucho-nx: path from the carousel centre to the console's top reader.
+    InsertPath insertPath{};
+    {
+        const float sc = slotLayout.cartW / (2.f * kCartHalfW * projScale);
+        const float cartH = 2.f * kCartHalfH * sc * projScale;
+        const float hoverMidY = slotLayout.cutY - 16.f * sy - 0.5f * cartH;
+        const float finalMidY = slotLayout.cutY - (1.f - kSubmergedRatio) * cartH + 0.5f * cartH;
+        insertPath.x = (slotLayout.centerX - screenW * 0.5f) / projScale;
+        insertPath.hoverY = (screenH * 0.5f - hoverMidY) / projScale;
+        insertPath.finalY = (screenH * 0.5f - finalMidY) / projScale;
+        insertPath.scale = sc;
+    }
+    (void)insertedCartH;
 
     const float halfW = (params.style == ArtStyle::Cartridge) ? kCartHalfW : kIconHalf;
     const float halfH = (params.style == ArtStyle::Cartridge) ? kCartHalfH : kIconHalf;
@@ -243,7 +263,7 @@ void FlowCarousel::draw(nxui::Renderer& r,
         });
         for (std::size_t eiIdx : exOrder) {
             const auto& ex = exList[eiIdx];
-            ItemPose pose = computePose(ex.relD, ArtStyle::Cartridge, 0.f, 0.f, false);
+            ItemPose pose = computePose(ex.relD, ArtStyle::Cartridge, 0.f, nullptr, false);
             const float p = std::clamp(ex.progress, 0.f, 1.f);
             const float ei = easeInCubic(p);
             pose.y -= 195.f * ei;
@@ -338,7 +358,7 @@ void FlowCarousel::draw(nxui::Renderer& r,
             slotView.drawBack(r, slotDraw);
         }
 
-        ItemPose pose = computePose(d, params.style, params.insertDepth, descentDeltaY, isSlotCart);
+        ItemPose pose = computePose(d, params.style, params.insertDepth, &insertPath, isSlotCart);
         if (params.enterProgress && idx >= 0 &&
             static_cast<std::size_t>(idx) < params.enterProgress->size()) {
             const float ep = std::clamp((*params.enterProgress)[static_cast<std::size_t>(idx)], 0.f, 1.f);
@@ -355,7 +375,7 @@ void FlowCarousel::draw(nxui::Renderer& r,
 
         // Hardware scissor clip applied EXCLUSIVELY to the inserted cartridge at slotLayout.cutY.
         // Adjacent cartridges, UI badges, shadows and overlays are NEVER inside this clip scope.
-        const bool clipForSlot = showSlot && (idx == params.slotCartIndex) && (params.insertDepth > 0.005f);
+        const bool clipForSlot = showSlot && (idx == params.slotCartIndex) && (params.insertDepth > kFlyPhase);
         if (clipForSlot) {
             r.pushClipRect({0.f, 0.f, screenW, slotLayout.cutY});
         }

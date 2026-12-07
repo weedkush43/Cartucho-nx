@@ -73,6 +73,13 @@ public:
         float frontHalfW = 162.f;// Half-width at frontY (wider in 3D perspective)
         float cornerR = 9.f;     // Smooth rounded corners on the front neon rim
         float labelY = 640.f;    // Vertical center for the "● INSERTADO" status label
+        // Cartucho-nx: whole Switch OLED (Splatoon 3) centered at the bottom
+        float consoleX = 380.f;  // left edge (incl. Joy-Con)
+        float consoleY = 483.f;  // top edge when fully risen (== cutY)
+        float consoleW = 520.f;
+        float consoleH = 219.f;
+        float joyConW = 77.f;
+        float slotHW = 34.f;     // half width of the top game-card reader
     };
 
     struct DrawParams {

@@ -1010,7 +1010,7 @@ void XciFlowActivity::beginMount(const cards::Game& g) {
     m_scroll[0] = static_cast<float>(targetIdx);
     snapSlotState(false, targetIdx);
     m_slotAccent = resolveSlotAccentTarget();
-    setInsertTarget(1.f, 0.42f);
+    setInsertTarget(1.f, 0.95f);
 
     m_state = FlowState::Mounting;
     m_mountingPath = g.xciPath;
@@ -2425,7 +2425,7 @@ void XciFlowActivity::onUpdate(float dt) {
             (std::abs(activeScroll() - static_cast<float>(mountedIdx)) < 0.30f);
 
         if (focusedOnMounted) {
-            setInsertTarget(1.f, 0.34f);
+            setInsertTarget(1.f, 0.90f);
             m_slotVis = std::min(1.f, m_slotVis + clampedDt / 0.20f);
             stepInsertTween(clampedDt);
             const float gTarget = 0.22f + 0.78f * std::clamp(m_insertPos, 0.f, 1.f);
@@ -2434,11 +2434,11 @@ void XciFlowActivity::onUpdate(float dt) {
             if (!m_insertImpactFired && m_insertTo > 0.5f && m_insertTweenT >= 0.74f) {
                 triggerInsertImpact();
             }
-            if (m_insertPos > 0.60f) {
+            if (m_insertPos > 0.92f) {
                 m_labelAlpha = std::min(1.f, m_labelAlpha + clampedDt / 0.18f);
             }
         } else {
-            setInsertTarget(0.f, 0.19f);
+            setInsertTarget(0.f, 0.45f);
             m_labelAlpha = std::max(0.f, m_labelAlpha - clampedDt / 0.13f);
             stepInsertTween(clampedDt);
             m_slotGlow = std::max(0.f, m_slotGlow - clampedDt / 0.18f);

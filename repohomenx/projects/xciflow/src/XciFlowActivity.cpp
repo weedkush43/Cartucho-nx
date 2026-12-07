@@ -303,6 +303,8 @@ void XciFlowActivity::onDestroy() {
     }
 
     m_users.clear();
+    m_slotView.setConsoleTexture(nullptr);
+    m_consoleTex = nxui::Texture{};
     m_ambientGlowTex = nxui::Texture{};
     m_xci.shutdown();
     m_audio.stop();
@@ -767,6 +769,42 @@ void XciFlowActivity::initAmbientGlowTexture() {
         }
     }
     m_ambientGlowTex.loadFromPixels(app().gpu(), app().renderer(), pixels.data(), S, S);
+
+    // Cartucho-nx: the console the cartridge is inserted into
+    if (m_consoleTex.loadFromFile(app().gpu(), app().renderer(), "romfs:/xciflow/switch_oled.png", 0)) {
+        m_slotView.setConsoleTexture(&m_consoleTex);
+    }
+    pollJoyConColors();
+}
+
+// Cartucho-nx: paint the console's Joy-Con with the colours of the ones connected now.
+void XciFlowActivity::pollJoyConColors() {
+#ifdef __SWITCH__
+    auto toColor = [](u32 c) {
+        // HidNpadControllerColor is RGBA8 (byte order R, G, B, A)
+        return nxui::Color(static_cast<float>(c & 0xFF) / 255.f,
+                           static_cast<float>((c >> 8) & 0xFF) / 255.f,
+                           static_cast<float>((c >> 16) & 0xFF) / 255.f, 1.f);
+    };
+    const HidNpadIdType ids[] = {HidNpadIdType_Handheld, HidNpadIdType_No1};
+    for (HidNpadIdType id : ids) {
+        const u32 style = hidGetNpadStyleSet(id);
+        if (style == 0) continue;
+        HidNpadControllerColor left{}, right{};
+        if (R_SUCCEEDED(hidGetNpadControllerColorSplit(id, &left, &right)) &&
+            (left.main != 0 || right.main != 0)) {
+            const nxui::Color l = left.main ? toColor(left.main) : toColor(right.main);
+            const nxui::Color r = right.main ? toColor(right.main) : toColor(left.main);
+            m_slotView.setJoyConColors(l, r);
+            return;
+        }
+        HidNpadControllerColor single{};
+        if (R_SUCCEEDED(hidGetNpadControllerColorSingle(id, &single)) && single.main != 0) {
+            m_slotView.setJoyConColors(toColor(single.main), toColor(single.main));
+            return;
+        }
+    }
+#endif
 }
 
 void XciFlowActivity::applyCartridgeListUpdate(std::vector<cards::Game> newList,
@@ -2072,6 +2110,10 @@ void XciFlowActivity::pumpDaemon() {
 void XciFlowActivity::onUpdate(float dt) {
     const float clampedDt = std::min(dt, 0.05f);
     m_time += clampedDt;
+    if (m_time >= m_joyColorPollT) {   // Joy-Con can be swapped at any time
+        m_joyColorPollT = m_time + 1.0f;
+        pollJoyConColors();
+    }
 
     pumpDaemon();
 

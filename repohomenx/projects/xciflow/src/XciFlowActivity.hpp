@@ -304,6 +304,9 @@ private:
 
     // Dynamic ambient radial glow behind active center cartridge
     nxui::Texture m_ambientGlowTex;
+    nxui::Texture m_consoleTex;      // Cartucho-nx: photo-real Switch OLED
+    float m_joyColorPollT = -1.f;   // next HID Joy-Con colour poll
+    void pollJoyConColors();
     nxui::Color m_glowCurrent{0.16f, 0.56f, 0.90f, 0.f};
     nxui::Color m_glowTarget{0.16f, 0.56f, 0.90f, 0.f};
 

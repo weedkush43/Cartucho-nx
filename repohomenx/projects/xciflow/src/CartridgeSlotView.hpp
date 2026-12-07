@@ -101,6 +101,26 @@ public:
 
     void drawBack(nxui::Renderer& r, const DrawParams& p) const;
     void drawFront(nxui::Renderer& r, const DrawParams& p) const;
+
+    // Cartucho-nx: photo-real Switch OLED (white Joy-Con shells, tinted at draw time
+    // with the colours the connected Joy-Con report). nullptr -> vector fallback.
+    void setConsoleTexture(const nxui::Texture* tex) { m_consoleTex = tex; }
+    void setJoyConColors(const nxui::Color& left, const nxui::Color& right) {
+        m_joyLeft = left;
+        m_joyRight = right;
+    }
+
+    // Fractions of the console picture (switch_oled.png, 1040x447)
+    static constexpr float kConsoleAspect = 447.f / 1040.f;
+    static constexpr float kJoyLeftEnd    = 0.142f;
+    static constexpr float kJoyRightStart = 0.861f;
+    static constexpr float kReaderX       = 0.769f;
+    static constexpr float kScreenL = 0.161f, kScreenR = 0.842f, kScreenT = 0.073f, kScreenB = 0.969f;
+
+private:
+    const nxui::Texture* m_consoleTex = nullptr;
+    nxui::Color m_joyLeft{0.10f, 0.17f, 0.62f, 1.f};   // Splatoon 3 base colours until HID answers
+    nxui::Color m_joyRight{0.98f, 0.88f, 0.07f, 1.f};
 };
 
 } // namespace xciflow

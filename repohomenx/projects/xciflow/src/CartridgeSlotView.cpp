@@ -331,21 +331,19 @@ CartridgeSlotView::Layout CartridgeSlotView::computeLayout(float screenW, float 
     const float sy = L.screenH / 720.f;
 
     // Switch OLED with Joy-Con is 242 x 102 mm: keep that ratio, centered at the bottom.
-    L.consoleW = 520.f * sy;
-    L.consoleH = L.consoleW * (102.f / 242.f);
+    L.consoleW = 560.f * sy;
+    L.consoleH = L.consoleW * kConsoleAspect;
     L.consoleX = (L.screenW - L.consoleW) * 0.5f;
     L.consoleY = L.screenH - 18.f * sy - L.consoleH;
-    L.joyConW = L.consoleW * (36.f / 242.f);
+    L.joyConW = L.consoleW * kJoyLeftEnd;
 
     // Game-card reader on the top edge, right side of the body (slightly enlarged
     // over real scale so the cover art is still readable).
-    const float bodyL = L.consoleX + L.joyConW;
-    const float bodyW = L.consoleW - 2.f * L.joyConW;
-    L.cartW = 58.f * sy;
-    L.slotHW = L.cartW * 0.5f + 5.f * sy;
-    L.centerX = bodyL + bodyW * 0.76f;
+    L.cartW = 50.f * sy;
+    L.slotHW = L.cartW * 0.5f + 4.f * sy;
+    L.centerX = L.consoleX + L.consoleW * kReaderX;
 
-    L.cutY = L.consoleY;   // reader mouth = clip line
+    L.cutY = L.consoleY + 3.f * sy;   // reader mouth = clip line
     L.backY = L.cutY - 10.f * sy;
     L.frontY = L.cutY + 8.f * sy;
     L.backHalfW = L.slotHW;
@@ -371,7 +369,27 @@ void CartridgeSlotView::drawBack(nxui::Renderer& r, const DrawParams& p) const {
                       nxui::Color(0.f, 0.f, 0.f, 0.55f * a));
     }
 
-    // Joy-Con
+    const float lit = std::clamp(p.labelAlpha, 0.f, 1.f);
+    if (m_consoleTex && m_consoleTex->valid()) {
+        const float tw = static_cast<float>(m_consoleTex->width());
+        const float th = static_cast<float>(m_consoleTex->height());
+        const float l0 = kJoyLeftEnd, r0 = kJoyRightStart;
+        auto tint = [&](const nxui::Color& c) { return nxui::Color(c.r, c.g, c.b, a); };
+        // left Joy-Con, body, right Joy-Con (white shells multiplied by the real colour)
+        r.drawTextureSub(m_consoleTex, {0.f, 0.f, tw * l0, th}, {g.x, g.y, g.w * l0, g.h}, tint(m_joyLeft));
+        r.drawTextureSub(m_consoleTex, {tw * l0, 0.f, tw * (r0 - l0), th},
+                         {g.x + g.w * l0, g.y, g.w * (r0 - l0), g.h}, nxui::Color(1.f, 1.f, 1.f, a));
+        r.drawTextureSub(m_consoleTex, {tw * r0, 0.f, tw * (1.f - r0), th},
+                         {g.x + g.w * r0, g.y, g.w * (1.f - r0), g.h}, tint(m_joyRight));
+        if (lit > 0.01f) {
+            const nxui::Rect scr{g.x + g.w * kScreenL, g.y + g.h * kScreenT,
+                                 g.w * (kScreenR - kScreenL), g.h * (kScreenB - kScreenT)};
+            r.drawGradientRect(scr, withA(acc, 0.12f * lit * a), withA(acc, 0.30f * lit * a));
+        }
+        return;
+    }
+
+    // Joy-Con (vector fallback when the picture is missing)
     drawJoyCon(r, g.x, g.y, g.jcW + 2.f * sy, g.h, sy, kLeftTop, kLeftBot, kRightTop, true, a);
     drawJoyCon(r, g.bodyR - 2.f * sy, g.y, g.jcW + 2.f * sy, g.h, sy, kRightTop, kRightBot, kLeftTop, false, a);
 
@@ -382,7 +400,6 @@ void CartridgeSlotView::drawBack(nxui::Renderer& r, const DrawParams& p) const {
     const nxui::Rect screen{g.bodyL + bezX, g.y + bezY, g.bodyR - g.bodyL - 2.f * bezX, g.h - 2.f * bezY};
     r.drawRect(screen, nxui::Color(0.012f, 0.012f, 0.016f, a));
     // screen picks up the cartridge's colour once it is inside
-    const float lit = std::clamp(p.labelAlpha, 0.f, 1.f);
     if (lit > 0.01f) {
         r.drawGradientRect(screen, withA(acc, 0.10f * lit * a), withA(acc, 0.28f * lit * a));
     }
@@ -456,7 +473,7 @@ void CartridgeSlotView::drawFront(nxui::Renderer& r, const DrawParams& p) const 
         const float dotR = 4.5f * sy;
         const float gap = 9.f * sy;
         const float totalW = dotR * 2.f + gap + textW;
-        const float midX = (g.bodyL + g.bodyR) * 0.5f;
+        const float midX = g.x + g.w * 0.5f * (kScreenL + kScreenR);
         const float startX = midX - totalW * 0.5f;
         const float labelY = g.y + g.h * 0.5f;
         const nxui::Vec2 dotPos{startX + dotR, labelY};

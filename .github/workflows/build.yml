@@ -45,6 +45,14 @@ jobs:
           xmake-version: branch@dev
           actions-cache-folder: .xmake-cache-W${{ steps.cache_key.outputs.key }}
 
+      - name: Fetch submodules (pinned to HomeNX upstream commits)
+        run: |
+          fetch() { rm -rf "$1"; git init -q "$1"; git -C "$1" remote add origin "$2"; git -C "$1" fetch -q --depth 1 origin "$3"; git -C "$1" checkout -q FETCH_HEAD; git -C "$1" submodule update -q --init --recursive --depth 1 || true; }
+          fetch lib/espeak-ng https://github.com/espeak-ng/espeak-ng.git fbe4b3764285c35b1f035cb8d09ad9fc19f71c30
+          fetch lib/Atmosphere-libs https://github.com/Atmosphere-NX/Atmosphere-libs d3083af1827cd6ca2a96feb9316eb85cd01bae1f
+          fetch lib/libnxtc https://github.com/PoloNX/libnxtc.git b4b6fb17677b21fcc820c11f4d987ddc6b006e2b
+          test -f lib/espeak-ng/CMakeLists.txt
+
       - name: Update xmake repository
         run: xmake repo -u --root
 

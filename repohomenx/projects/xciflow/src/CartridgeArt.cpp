@@ -1,0 +1,1075 @@
+#include "CartridgeArt.hpp"
+#include <nxui/core/ImageDecode.hpp>
+#include <switchu/control_cache.hpp>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <strings.h>
+
+namespace xciflow {
+namespace {
+
+inline std::uint8_t clampU8(int v) {
+    return static_cast<std::uint8_t>(std::clamp(v, 0, 255));
+}
+
+inline void blendPixel(std::uint8_t* dst, std::uint8_t sr, std::uint8_t sg,
+                       std::uint8_t sb, std::uint8_t sa) {
+    if (sa == 0) return;
+    if (sa == 255) {
+        dst[0] = sr;
+        dst[1] = sg;
+        dst[2] = sb;
+        dst[3] = 255;
+        return;
+    }
+    const int a = sa;
+    const int inv = 255 - a;
+    const int outA = a + (dst[3] * inv + 127) / 255;
+    if (outA <= 0) return;
+    dst[0] = clampU8((sr * a + dst[0] * inv + 127) / 255);
+    dst[1] = clampU8((sg * a + dst[1] * inv + 127) / 255);
+    dst[2] = clampU8((sb * a + dst[2] * inv + 127) / 255);
+    dst[3] = clampU8(outA);
+}
+
+inline float sdRoundedBox(float px, float py, float hx, float hy, float r) {
+    const float rr = std::min(r, std::min(hx, hy));
+    const float qx = std::abs(px) - (hx - rr);
+    const float qy = std::abs(py) - (hy - rr);
+    const float ox = std::max(qx, 0.f);
+    const float oy = std::max(qy, 0.f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - rr;
+}
+
+void fillRoundedRect(std::uint8_t* buf, int W, int H,
+                     float x, float y, float w, float h, float r,
+                     std::uint8_t cr, std::uint8_t cg, std::uint8_t cb, std::uint8_t ca) {
+    const float cx = x + w * 0.5f;
+    const float cy = y + h * 0.5f;
+    const float hx = w * 0.5f;
+    const float hy = h * 0.5f;
+    const int x0 = std::max(0, static_cast<int>(std::floor(x - 1.f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(y - 1.f)));
+    const int x1 = std::min(W - 1, static_cast<int>(std::ceil(x + w + 1.f)));
+    const int y1 = std::min(H - 1, static_cast<int>(std::ceil(y + h + 1.f)));
+    for (int py = y0; py <= y1; ++py) {
+        for (int px = x0; px <= x1; ++px) {
+            const float d = sdRoundedBox(px + 0.5f - cx, py + 0.5f - cy, hx, hy, r);
+            if (d > 0.75f) continue;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+            const std::uint8_t a = static_cast<std::uint8_t>(std::lround(ca * cov));
+            blendPixel(buf + (static_cast<std::size_t>(py) * W + px) * 4, cr, cg, cb, a);
+        }
+    }
+}
+
+void strokeRoundedRect(std::uint8_t* buf, int W, int H,
+                       float x, float y, float w, float h, float r, float thick,
+                       std::uint8_t cr, std::uint8_t cg, std::uint8_t cb, std::uint8_t ca) {
+    const float cx = x + w * 0.5f;
+    const float cy = y + h * 0.5f;
+    const float hx = w * 0.5f;
+    const float hy = h * 0.5f;
+    const float halfT = thick * 0.5f;
+    const int x0 = std::max(0, static_cast<int>(std::floor(x - 2.f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(y - 2.f)));
+    const int x1 = std::min(W - 1, static_cast<int>(std::ceil(x + w + 2.f)));
+    const int y1 = std::min(H - 1, static_cast<int>(std::ceil(y + h + 2.f)));
+    for (int py = y0; py <= y1; ++py) {
+        for (int px = x0; px <= x1; ++px) {
+            const float d = sdRoundedBox(px + 0.5f - cx, py + 0.5f - cy, hx, hy, r);
+            const float sd = std::abs(d + halfT) - halfT;
+            if (sd > 0.75f) continue;
+            const float cov = std::clamp(0.5f - sd, 0.f, 1.f);
+            const std::uint8_t a = static_cast<std::uint8_t>(std::lround(ca * cov));
+            blendPixel(buf + (static_cast<std::size_t>(py) * W + px) * 4, cr, cg, cb, a);
+        }
+    }
+}
+
+void fillCircle(std::uint8_t* buf, int W, int H, float cx, float cy, float r,
+                std::uint8_t cr, std::uint8_t cg, std::uint8_t cb, std::uint8_t ca) {
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 1.f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 1.f)));
+    const int x1 = std::min(W - 1, static_cast<int>(std::ceil(cx + r + 1.f)));
+    const int y1 = std::min(H - 1, static_cast<int>(std::ceil(cy + r + 1.f)));
+    for (int py = y0; py <= y1; ++py) {
+        for (int px = x0; px <= x1; ++px) {
+            const float dx = px + 0.5f - cx;
+            const float dy = py + 0.5f - cy;
+            const float d = std::sqrt(dx * dx + dy * dy) - r;
+            if (d > 0.75f) continue;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+            blendPixel(buf + (static_cast<std::size_t>(py) * W + px) * 4,
+                       cr, cg, cb, static_cast<std::uint8_t>(std::lround(ca * cov)));
+        }
+    }
+}
+
+void drawLineCapsule(std::uint8_t* buf, int W, int H,
+                     float x0, float y0, float x1, float y1, float radius,
+                     std::uint8_t cr, std::uint8_t cg, std::uint8_t cb, std::uint8_t ca) {
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float lenSq = dx * dx + dy * dy;
+    const int minX = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - radius - 1.f)));
+    const int maxX = std::min(W - 1, static_cast<int>(std::ceil(std::max(x0, x1) + radius + 1.f)));
+    const int minY = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - radius - 1.f)));
+    const int maxY = std::min(H - 1, static_cast<int>(std::ceil(std::max(y0, y1) + radius + 1.f)));
+    for (int py = minY; py <= maxY; ++py) {
+        for (int px = minX; px <= maxX; ++px) {
+            const float cx = px + 0.5f;
+            const float cy = py + 0.5f;
+            const float t = (lenSq > 1e-6f)
+                ? std::clamp(((cx - x0) * dx + (cy - y0) * dy) / lenSq, 0.f, 1.f)
+                : 0.f;
+            const float qx = cx - (x0 + dx * t);
+            const float qy = cy - (y0 + dy * t);
+            const float d = std::sqrt(qx * qx + qy * qy) - radius;
+            if (d > 0.75f) continue;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+            blendPixel(buf + (static_cast<std::size_t>(py) * W + px) * 4,
+                       cr, cg, cb, static_cast<std::uint8_t>(std::lround(ca * cov)));
+        }
+    }
+}
+
+void fillTriangle(std::uint8_t* buf, int W, int H,
+                  float x0, float y0, float x1, float y1, float x2, float y2,
+                  std::uint8_t cr, std::uint8_t cg, std::uint8_t cb, std::uint8_t ca) {
+    const int minX = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}) - 1.f)));
+    const int maxX = std::min(W - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}) + 1.f)));
+    const int minY = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}) - 1.f)));
+    const int maxY = std::min(H - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}) + 1.f)));
+    auto edgeDist = [](float ax, float ay, float bx, float by, float px, float py) -> float {
+        const float ex = bx - ax;
+        const float ey = by - ay;
+        const float len = std::sqrt(ex * ex + ey * ey);
+        if (len < 1e-6f) return 0.f;
+        return ((px - ax) * ey - (py - ay) * ex) / len;
+    };
+    const float sign = (edgeDist(x0, y0, x1, y1, x2, y2) >= 0.f) ? 1.f : -1.f;
+    for (int py = minY; py <= maxY; ++py) {
+        for (int px = minX; px <= maxX; ++px) {
+            const float cx = px + 0.5f;
+            const float cy = py + 0.5f;
+            const float d0 = sign * edgeDist(x0, y0, x1, y1, cx, cy);
+            const float d1 = sign * edgeDist(x1, y1, x2, y2, cx, cy);
+            const float d2 = sign * edgeDist(x2, y2, x0, y0, cx, cy);
+            const float sd = -std::min({d0, d1, d2});
+            if (sd > 0.75f) continue;
+            const float cov = std::clamp(0.5f - sd, 0.f, 1.f);
+            blendPixel(buf + (static_cast<std::size_t>(py) * W + px) * 4,
+                       cr, cg, cb, static_cast<std::uint8_t>(std::lround(ca * cov)));
+        }
+    }
+}
+
+void drawStorageBadge(std::uint8_t* buf, int W, int H, float bx, float by, bool isUsb) {
+    constexpr float bw = 26.f;
+    constexpr float bh = 24.f;
+    constexpr float br = 7.f;
+
+    fillRoundedRect(buf, W, H, bx, by, bw, bh, br, 14, 18, 28, 220);
+    strokeRoundedRect(buf, W, H, bx, by, bw, bh, br, 1.2f,
+                      isUsb ? 80 : 195, isUsb ? 205 : 215, isUsb ? 255 : 230, 215);
+
+    const float cx = bx + bw * 0.5f;
+    const float cy = by + bh * 0.5f;
+
+    if (isUsb) {
+        // Minimalist USB trident icon (cyan-white)
+        const std::uint8_t r = 130, g = 226, b = 255, a = 255;
+        fillCircle(buf, W, H, cx, cy + 5.6f, 2.0f, r, g, b, a);
+        drawLineCapsule(buf, W, H, cx, cy + 4.8f, cx, cy - 4.6f, 0.85f, r, g, b, a);
+        fillTriangle(buf, W, H, cx, cy - 8.2f, cx - 2.6f, cy - 4.2f, cx + 2.6f, cy - 4.2f, r, g, b, a);
+        // Left branch + circle
+        drawLineCapsule(buf, W, H, cx, cy + 2.2f, cx - 4.2f, cy - 0.5f, 0.75f, r, g, b, a);
+        drawLineCapsule(buf, W, H, cx - 4.2f, cy - 0.5f, cx - 4.2f, cy - 3.0f, 0.75f, r, g, b, a);
+        fillCircle(buf, W, H, cx - 4.2f, cy - 3.6f, 1.45f, r, g, b, a);
+        // Right branch + square
+        drawLineCapsule(buf, W, H, cx, cy + 0.9f, cx + 4.2f, cy - 1.8f, 0.75f, r, g, b, a);
+        drawLineCapsule(buf, W, H, cx + 4.2f, cy - 1.8f, cx + 4.2f, cy - 4.0f, 0.75f, r, g, b, a);
+        fillRoundedRect(buf, W, H, cx + 2.8f, cy - 6.0f, 2.8f, 2.8f, 0.5f, r, g, b, a);
+    } else {
+        // Minimalist microSD card icon (clean white)
+        constexpr float mw = 11.f;
+        constexpr float mh = 14.f;
+        const float x0 = cx - mw * 0.5f;
+        const float y0 = cy - mh * 0.5f;
+        fillRoundedRect(buf, W, H, x0, y0, mw, mh, 1.8f, 240, 246, 255, 255);
+        // Top-right clipped corner cutout
+        fillTriangle(buf, W, H, x0 + mw - 3.6f, y0 - 0.4f, x0 + mw + 0.4f, y0 - 0.4f,
+                     x0 + mw + 0.4f, y0 + 3.6f, 14, 18, 28, 255);
+        // Right-edge side notch cutout
+        fillRoundedRect(buf, W, H, x0 + mw - 1.6f, y0 + 6.2f, 2.0f, 2.4f, 0.4f, 14, 18, 28, 255);
+        // Three tiny top contact slits
+        for (int i = 0; i < 3; ++i) {
+            fillRoundedRect(buf, W, H, x0 + 1.8f + i * 2.1f, y0 + 1.7f, 1.1f, 3.2f, 0.3f, 14, 18, 28, 255);
+        }
+    }
+}
+
+void rgbToHsv(float r, float g, float b, float& hDeg, float& s, float& v) {
+    const float maxC = std::max({r, g, b});
+    const float minC = std::min({r, g, b});
+    const float delta = maxC - minC;
+    v = maxC;
+    s = (maxC > 1e-5f) ? (delta / maxC) : 0.f;
+    if (delta < 1e-5f) {
+        hDeg = 0.f;
+        return;
+    }
+    if (maxC == r) {
+        hDeg = 60.f * std::fmod((g - b) / delta, 6.f);
+    } else if (maxC == g) {
+        hDeg = 60.f * ((b - r) / delta + 2.f);
+    } else {
+        hDeg = 60.f * ((r - g) / delta + 4.f);
+    }
+    if (hDeg < 0.f) hDeg += 360.f;
+}
+
+nxui::Color hsvToColor(float hDeg, float s, float v) {
+    const float c = v * s;
+    const float hh = std::fmod(std::max(0.f, hDeg), 360.f) / 60.f;
+    const float x = c * (1.f - std::abs(std::fmod(hh, 2.f) - 1.f));
+    const float m = v - c;
+    float r = 0.f, g = 0.f, b = 0.f;
+    if (hh < 1.f)      { r = c; g = x; }
+    else if (hh < 2.f) { r = x; g = c; }
+    else if (hh < 3.f) { g = c; b = x; }
+    else if (hh < 4.f) { g = x; b = c; }
+    else if (hh < 5.f) { r = x; b = c; }
+    else               { r = c; b = x; }
+    return nxui::Color(r + m, g + m, b + m, 1.f);
+}
+
+nxui::Color extractDominantAccentColor(const std::uint8_t* rgba, int w, int h) {
+    const nxui::Color fallback(0.18f, 0.58f, 0.90f, 1.f);
+    if (!rgba || w <= 0 || h <= 0) return fallback;
+
+    constexpr int kBins = 24;
+    double binWeight[kBins]{};
+    double binR[kBins]{};
+    double binG[kBins]{};
+    double binB[kBins]{};
+    double totalWeight = 0.0;
+
+    const int step = std::max(1, std::min(w, h) / 64);
+    for (int py = 0; py < h; py += step) {
+        for (int px = 0; px < w; px += step) {
+            const std::uint8_t* p = rgba + (static_cast<std::size_t>(py) * w + px) * 4;
+            if (p[3] < 128) continue;
+            const float r = static_cast<float>(p[0]) / 255.f;
+            const float g = static_cast<float>(p[1]) / 255.f;
+            const float b = static_cast<float>(p[2]) / 255.f;
+            float hue = 0.f, sat = 0.f, val = 0.f;
+            rgbToHsv(r, g, b, hue, sat, val);
+
+            const float lumWeight = (val > 0.14f && val < 0.96f) ? 1.0f : 0.25f;
+            const float wgt = (sat * sat + 0.06f) * lumWeight;
+            const int bin = std::clamp(static_cast<int>(hue / 15.f), 0, kBins - 1);
+            binWeight[bin] += wgt;
+            binR[bin] += r * wgt;
+            binG[bin] += g * wgt;
+            binB[bin] += b * wgt;
+            totalWeight += wgt;
+        }
+    }
+
+    if (totalWeight < 1e-4) return fallback;
+
+    int bestBin = 0;
+    for (int i = 1; i < kBins; ++i) {
+        if (binWeight[i] > binWeight[bestBin]) bestBin = i;
+    }
+
+    const int prevBin = (bestBin - 1 + kBins) % kBins;
+    const int nextBin = (bestBin + 1) % kBins;
+    const double sumW = binWeight[prevBin] * 0.55 + binWeight[bestBin] + binWeight[nextBin] * 0.55;
+    if (sumW < 1e-5) return fallback;
+
+    const float avgR = static_cast<float>((binR[prevBin] * 0.55 + binR[bestBin] + binR[nextBin] * 0.55) / sumW);
+    const float avgG = static_cast<float>((binG[prevBin] * 0.55 + binG[bestBin] + binG[nextBin] * 0.55) / sumW);
+    const float avgB = static_cast<float>((binB[prevBin] * 0.55 + binB[bestBin] + binB[nextBin] * 0.55) / sumW);
+
+    float outH = 0.f, outS = 0.f, outV = 0.f;
+    rgbToHsv(avgR, avgG, avgB, outH, outS, outV);
+    if (outS < 0.06f) return fallback;
+    outS = std::clamp(std::max(outS, 0.58f), 0.f, 0.95f);
+    outV = std::clamp(std::max(outV, 0.78f), 0.78f, 0.98f);
+    return hsvToColor(outH, outS, outV);
+}
+
+// Draws the iconic Nintendo Switch twin Joy-Con mark in white on the red header.
+void drawSwitchLogo(std::uint8_t* buf, int W, int H, float x, float y, float size) {
+    const float halfW = size * 0.44f;
+    const float gap = size * 0.10f;
+    const float rad = size * 0.22f;
+    const float leftX = x;
+    const float rightX = x + halfW + gap;
+
+    // Left Joy-Con: white outline with red interior + white top stick
+    fillRoundedRect(buf, W, H, leftX, y, halfW, size, rad, 255, 255, 255, 255);
+    fillRoundedRect(buf, W, H, leftX + size * 0.10f, y + size * 0.10f,
+                    halfW - size * 0.20f, size - size * 0.20f, rad * 0.55f, 224, 16, 28, 255);
+    fillCircle(buf, W, H, leftX + halfW * 0.50f, y + size * 0.34f, size * 0.10f, 255, 255, 255, 255);
+
+    // Right Joy-Con: solid white body + red bottom stick
+    fillRoundedRect(buf, W, H, rightX, y, halfW, size, rad, 255, 255, 255, 255);
+    fillCircle(buf, W, H, rightX + halfW * 0.50f, y + size * 0.62f, size * 0.11f, 224, 16, 28, 255);
+}
+
+// Blits UTF-8 text using an exclusive worker TTF_Font* into an RGBA buffer.
+void drawTextRgba(std::uint8_t* buf, int W, int H, TTF_Font* font,
+                  const std::string& text, float centerX, float centerY,
+                  std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a = 255,
+                  bool leftAlign = false) {
+    if (!font || text.empty()) return;
+    SDL_Color col{r, g, b, a};
+    SDL_Surface* raw = TTF_RenderUTF8_Blended(font, text.c_str(), col);
+    if (!raw) return;
+    SDL_Surface* surf = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(raw);
+    if (!surf) return;
+
+    const int sw = surf->w;
+    const int sh = surf->h;
+    const int dstX0 = leftAlign ? static_cast<int>(std::lround(centerX))
+                                : static_cast<int>(std::lround(centerX - sw * 0.5f));
+    const int dstY0 = static_cast<int>(std::lround(centerY - sh * 0.5f));
+    const auto* srcBytes = static_cast<const std::uint8_t*>(surf->pixels);
+
+    for (int sy = 0; sy < sh; ++sy) {
+        const int dy = dstY0 + sy;
+        if (dy < 0 || dy >= H) continue;
+        const std::uint8_t* row = srcBytes + sy * surf->pitch;
+        for (int sx = 0; sx < sw; ++sx) {
+            const int dx = dstX0 + sx;
+            if (dx < 0 || dx >= W) continue;
+            const std::uint8_t sa = static_cast<std::uint8_t>((row[sx * 4 + 3] * a) / 255);
+            if (sa == 0) continue;
+            blendPixel(buf + (static_cast<std::size_t>(dy) * W + dx) * 4,
+                       row[sx * 4 + 0], row[sx * 4 + 1], row[sx * 4 + 2], sa);
+        }
+    }
+    SDL_FreeSurface(surf);
+}
+
+// Bilinear blit of an RGBA source image into destination rect with rounded mask clipping.
+void blitScaledRounded(std::uint8_t* dst, int dstW, int dstH,
+                       const std::uint8_t* src, int srcW, int srcH,
+                       float rx, float ry, float rw, float rh,
+                       float clipX, float clipY, float clipW, float clipH, float clipR) {
+    if (!src || srcW <= 0 || srcH <= 0) return;
+    const float ccx = clipX + clipW * 0.5f;
+    const float ccy = clipY + clipH * 0.5f;
+    const float chx = clipW * 0.5f;
+    const float chy = clipH * 0.5f;
+
+    const int x0 = std::max(0, static_cast<int>(std::floor(rx)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(ry)));
+    const int x1 = std::min(dstW - 1, static_cast<int>(std::ceil(rx + rw)));
+    const int y1 = std::min(dstH - 1, static_cast<int>(std::ceil(ry + rh)));
+
+    for (int py = y0; py <= y1; ++py) {
+        const float v = (py + 0.5f - ry) / rh;
+        if (v < 0.f || v > 1.f) continue;
+        const float sy = std::clamp(v * (srcH - 1), 0.f, static_cast<float>(srcH - 1));
+        const int iy0 = static_cast<int>(sy);
+        const int iy1 = std::min(srcH - 1, iy0 + 1);
+        const float fy = sy - iy0;
+
+        for (int px = x0; px <= x1; ++px) {
+            const float u = (px + 0.5f - rx) / rw;
+            if (u < 0.f || u > 1.f) continue;
+
+            const float d = sdRoundedBox(px + 0.5f - ccx, py + 0.5f - ccy, chx, chy, clipR);
+            if (d > 0.75f) continue;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+
+            const float sx = std::clamp(u * (srcW - 1), 0.f, static_cast<float>(srcW - 1));
+            const int ix0 = static_cast<int>(sx);
+            const int ix1 = std::min(srcW - 1, ix0 + 1);
+            const float fx = sx - ix0;
+
+            const std::uint8_t* p00 = src + (static_cast<std::size_t>(iy0) * srcW + ix0) * 4;
+            const std::uint8_t* p10 = src + (static_cast<std::size_t>(iy0) * srcW + ix1) * 4;
+            const std::uint8_t* p01 = src + (static_cast<std::size_t>(iy1) * srcW + ix0) * 4;
+            const std::uint8_t* p11 = src + (static_cast<std::size_t>(iy1) * srcW + ix1) * 4;
+
+            auto sample = [&](int c) -> std::uint8_t {
+                const float top = p00[c] * (1.f - fx) + p10[c] * fx;
+                const float bot = p01[c] * (1.f - fx) + p11[c] * fx;
+                return clampU8(static_cast<int>(std::lround(top * (1.f - fy) + bot * fy)));
+            };
+
+            const std::uint8_t sr = sample(0);
+            const std::uint8_t sg = sample(1);
+            const std::uint8_t sb = sample(2);
+            const std::uint8_t sa = static_cast<std::uint8_t>(std::lround(sample(3) * cov));
+            blendPixel(dst + (static_cast<std::size_t>(py) * dstW + px) * 4, sr, sg, sb, sa);
+        }
+    }
+}
+
+std::string buildCartCode(const cards::Game& g) {
+    if (!g.xciCartCode.empty()) return g.xciCartCode;
+    char buf[32]{};
+    const std::uint32_t mid = static_cast<std::uint32_t>((g.xciTitleId >> 12) & 0xFFFFu);
+    std::snprintf(buf, sizeof(buf), "LA-H-%04X-0000", mid ? mid : static_cast<std::uint32_t>(g.id & 0xFFFFu));
+    return buf;
+}
+
+std::vector<std::uint8_t> bakeCartridgeTexture(const cards::Game& g,
+                                               const std::vector<std::uint8_t>& coverRgba,
+                                               int coverW, int coverH,
+                                               TTF_Font* fontSmall,
+                                               TTF_Font* fontSwitch,
+                                               TTF_Font* fontCode,
+                                               TTF_Font* fontFallback) {
+    constexpr int W = CartridgeArtCache::kCartW;
+    constexpr int H = CartridgeArtCache::kCartH;
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(W) * H * 4, 0);
+
+    // 1. Physical cartridge dark matte shell
+    fillRoundedRect(out.data(), W, H, 2.f, 2.f, W - 4.f, H - 4.f, 24.f, 30, 32, 37, 255);
+    // Subtle vertical lighting gradient across plastic shell
+    for (int py = 4; py < H - 4; ++py) {
+        const float t = static_cast<float>(py) / static_cast<float>(H);
+        const int delta = static_cast<int>(std::lround((0.5f - t) * 14.f));
+        for (int px = 4; px < W - 4; ++px) {
+            std::uint8_t* p = out.data() + (static_cast<std::size_t>(py) * W + px) * 4;
+            if (p[3] < 200) continue;
+            p[0] = clampU8(p[0] + delta);
+            p[1] = clampU8(p[1] + delta);
+            p[2] = clampU8(p[2] + delta);
+        }
+    }
+    strokeRoundedRect(out.data(), W, H, 2.5f, 2.5f, W - 5.f, H - 5.f, 23.f, 2.0f, 68, 73, 84, 200);
+
+    // Subtle molded top ridge
+    fillRoundedRect(out.data(), W, H, 26.f, 9.f, W - 52.f, 6.f, 3.f, 22, 24, 28, 255);
+
+    // 2. Inner recessed label well (matches Nintendo Switch cartridge proportions)
+    constexpr float lblX = 18.f;
+    constexpr float lblY = 24.f;
+    constexpr float lblW = W - 36.f;  // 284
+    constexpr float lblH = 374.f;
+    constexpr float lblR = 14.f;
+    fillRoundedRect(out.data(), W, H, lblX - 2.f, lblY - 2.f, lblW + 4.f, lblH + 4.f, lblR + 2.f, 14, 15, 18, 255);
+    fillRoundedRect(out.data(), W, H, lblX, lblY, lblW, lblH, lblR, 18, 20, 24, 255);
+
+    // 3. Red Nintendo Switch header band (top 82 px of label)
+    constexpr float headerH = 82.f;
+    for (int py = static_cast<int>(lblY); py < static_cast<int>(lblY + headerH); ++py) {
+        for (int px = static_cast<int>(lblX); px < static_cast<int>(lblX + lblW); ++px) {
+            const float d = sdRoundedBox(px + 0.5f - (lblX + lblW * 0.5f),
+                                         py + 0.5f - (lblY + lblH * 0.5f),
+                                         lblW * 0.5f, lblH * 0.5f, lblR);
+            if (d > 0.75f) continue;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+            blendPixel(out.data() + (static_cast<std::size_t>(py) * W + px) * 4,
+                       228, 12, 24, static_cast<std::uint8_t>(std::lround(255.f * cov)));
+        }
+    }
+    drawSwitchLogo(out.data(), W, H, lblX + 34.f, lblY + 17.f, 46.f);
+    drawTextRgba(out.data(), W, H, fontSmall, "N I N T E N D O", lblX + 94.f, lblY + 28.f, 255, 255, 255, 245, true);
+    drawTextRgba(out.data(), W, H, fontSwitch, "SWITCH", lblX + 92.f, lblY + 54.f, 255, 255, 255, 255, true);
+
+    // Minimalist microSD / USB icon badge on bottom-right of red header (leaves top-right clear for Nextendo badge)
+    drawStorageBadge(out.data(), W, H, lblX + lblW - 32.f, lblY + headerH - 29.f, g.xciIsUsb);
+
+    // 4. Central game artwork area (square-ish 284x256 under red band)
+    constexpr float artY = lblY + headerH;
+    constexpr float codeBarH = 36.f;
+    constexpr float artH = lblH - headerH - codeBarH; // 256 px exact!
+    if (!coverRgba.empty() && coverW > 0 && coverH > 0) {
+        // Fill width 284, crop/fit vertically cleanly (256x256 cover -> slightly zoomed to fill 284x256)
+        const float scale = std::max(lblW / static_cast<float>(coverW), artH / static_cast<float>(coverH));
+        const float drawW = coverW * scale;
+        const float drawH = coverH * scale;
+        const float drawX = lblX + (lblW - drawW) * 0.5f;
+        const float drawY = artY + (artH - drawH) * 0.5f;
+        blitScaledRounded(out.data(), W, H, coverRgba.data(), coverW, coverH,
+                          drawX, drawY, drawW, drawH,
+                          lblX, artY, lblW, artH, 0.f);
+    } else {
+        // Clean dark gradient fallback with title text
+        for (int py = static_cast<int>(artY); py < static_cast<int>(artY + artH); ++py) {
+            const float t = (py - artY) / artH;
+            const std::uint8_t r = clampU8(static_cast<int>(26 + 18 * (1.f - t)));
+            const std::uint8_t gg = clampU8(static_cast<int>(34 + 28 * (1.f - t)));
+            const std::uint8_t b = clampU8(static_cast<int>(54 + 44 * (1.f - t)));
+            for (int px = static_cast<int>(lblX); px < static_cast<int>(lblX + lblW); ++px) {
+                std::uint8_t* p = out.data() + (static_cast<std::size_t>(py) * W + px) * 4;
+                p[0] = r; p[1] = gg; p[2] = b; p[3] = 255;
+            }
+        }
+        std::string label = g.name.empty() ? "Nintendo Switch" : g.name;
+        if (label.size() > 22) label = label.substr(0, 20) + "..";
+        drawTextRgba(out.data(), W, H, fontFallback, label, lblX + lblW * 0.5f, artY + artH * 0.5f, 235, 240, 250, 240);
+    }
+
+    // 5. Bottom black strip with cartridge code (LA-H-XXXX-0000)
+    constexpr float codeY = artY + artH;
+    for (int py = static_cast<int>(codeY); py < static_cast<int>(lblY + lblH); ++py) {
+        for (int px = static_cast<int>(lblX); px < static_cast<int>(lblX + lblW); ++px) {
+            const float d = sdRoundedBox(px + 0.5f - (lblX + lblW * 0.5f),
+                                         py + 0.5f - (lblY + lblH * 0.5f),
+                                         lblW * 0.5f, lblH * 0.5f, lblR);
+            if (d > 0.75f) continue;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+            blendPixel(out.data() + (static_cast<std::size_t>(py) * W + px) * 4,
+                       14, 15, 18, static_cast<std::uint8_t>(std::lround(255.f * cov)));
+        }
+    }
+    drawTextRgba(out.data(), W, H, fontCode, buildCartCode(g),
+                 lblX + lblW * 0.5f, codeY + codeBarH * 0.5f, 236, 240, 246, 245);
+
+    // 6. Molded inverted triangle indicator at bottom center of cartridge shell
+    const float triTopY = lblY + lblH + 14.f;
+    const float triH = 22.f;
+    const float triHalfW = 24.f;
+    const float triCx = W * 0.5f;
+    for (int py = static_cast<int>(triTopY); py <= static_cast<int>(triTopY + triH); ++py) {
+        const float frac = std::clamp((py - triTopY) / triH, 0.f, 1.f);
+        const float halfSpan = triHalfW * (1.f - frac);
+        const int x0 = std::max(0, static_cast<int>(std::floor(triCx - halfSpan)));
+        const int x1 = std::min(W - 1, static_cast<int>(std::ceil(triCx + halfSpan)));
+        for (int px = x0; px <= x1; ++px) {
+            blendPixel(out.data() + (static_cast<std::size_t>(py) * W + px) * 4, 15, 16, 19, 220);
+        }
+    }
+
+    return out;
+}
+
+std::vector<std::uint8_t> bakeSquareIconTexture(const cards::Game& g, TTF_Font* fontFallback) {
+    constexpr int S = CartridgeArtCache::kIconSize;
+    const std::vector<std::uint8_t> encoded = cards::gameIcon(g);
+
+    if (!encoded.empty()) {
+        int iw = 0, ih = 0, ch = 0;
+        if (stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ch) &&
+            nxui::image::sizeAllowed(iw, ih, "xciflow-icon")) {
+            nxui::image::BigDecode bigGuard(iw, ih);
+            unsigned char* px = stbi_load_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ch, 4);
+            if (px) {
+                std::vector<std::uint8_t> out(static_cast<std::size_t>(S) * S * 4, 0);
+                if (iw == S && ih == S) {
+                    std::memcpy(out.data(), px, out.size());
+                } else {
+                    const float scale = std::max(static_cast<float>(S) / iw, static_cast<float>(S) / ih);
+                    const float dw = iw * scale;
+                    const float dh = ih * scale;
+                    blitScaledRounded(out.data(), S, S, px, iw, ih,
+                                      (S - dw) * 0.5f, (S - dh) * 0.5f, dw, dh,
+                                      0.f, 0.f, static_cast<float>(S), static_cast<float>(S), 0.f);
+                }
+                stbi_image_free(px);
+                return out;
+            }
+        }
+    }
+
+    // Minimalist dark square tile fallback with title initials
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(S) * S * 4, 0);
+    for (int py = 0; py < S; ++py) {
+        const float t = static_cast<float>(py) / S;
+        const std::uint8_t v = clampU8(static_cast<int>(36 - 12 * t));
+        for (int px = 0; px < S; ++px) {
+            std::uint8_t* p = out.data() + (static_cast<std::size_t>(py) * S + px) * 4;
+            p[0] = v; p[1] = clampU8(v + 2); p[2] = clampU8(v + 6); p[3] = 255;
+        }
+    }
+    std::string label = g.name.empty() ? "App" : g.name;
+    if (label.size() > 16) label = label.substr(0, 14) + "..";
+    drawTextRgba(out.data(), S, S, fontFallback, label, S * 0.5f, S * 0.5f, 232, 238, 248, 240);
+    return out;
+}
+
+} // namespace
+
+CartridgeArtCache::~CartridgeArtCache() {
+    stop();
+}
+
+void CartridgeArtCache::start(cards::XciManager* xci, const std::string& fontPath) {
+    stop();
+    m_xci = xci;
+    m_fontPath = fontPath;
+    m_stop.store(false, std::memory_order_release);
+    m_worker = std::thread([this]() { workerLoop(); });
+}
+
+void CartridgeArtCache::stop() {
+    m_stop.store(true, std::memory_order_release);
+    m_queueCv.notify_all();
+    if (m_worker.joinable()) m_worker.join();
+    {
+        std::lock_guard<std::mutex> lk(m_queueMutex);
+        m_jobs.clear();
+        m_done.clear();
+    }
+    m_entries.clear();
+    m_nextendoBadges.clear();
+    if (m_badgeFont) {
+        TTF_CloseFont(m_badgeFont);
+        m_badgeFont = nullptr;
+    }
+    m_vramUsed = 0;
+}
+
+namespace {
+
+std::string formatNextendoCount(int count) {
+    if (count < 1000) return std::to_string(count);
+    if (count < 10000) {
+        char buf[16]{};
+        std::snprintf(buf, sizeof(buf), "%d,%03d", count / 1000, count % 1000);
+        return buf;
+    }
+    char buf[16]{};
+    const float k = static_cast<float>(count) / 1000.f;
+    std::snprintf(buf, sizeof(buf), k >= 100.f ? "%.0fK" : "%.1fK", k);
+    return buf;
+}
+
+} // namespace
+
+const nxui::Texture* CartridgeArtCache::getNextendoBadge(nxui::GpuDevice& gpu, nxui::Renderer& ren,
+                                                         int count, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (count <= 0) return nullptr;
+
+    if (auto it = m_nextendoBadges.find(count); it != m_nextendoBadges.end()) {
+        if (it->second.tex && it->second.tex->valid()) {
+            outW = it->second.w;
+            outH = it->second.h;
+            return it->second.tex.get();
+        }
+    }
+
+    if (m_nextendoBadges.size() >= 64) {
+        m_nextendoBadges.clear();
+    }
+    if (!m_badgeFont && !m_fontPath.empty()) {
+        m_badgeFont = TTF_OpenFont(m_fontPath.c_str(), 32);
+    }
+
+    const std::string label = formatNextendoCount(count);
+    int tw = static_cast<int>(label.size()) * 18;
+    int th = 32;
+    if (m_badgeFont) {
+        TTF_SizeUTF8(m_badgeFont, label.c_str(), &tw, &th);
+    }
+
+    constexpr int H = 60;
+    const int W = std::clamp(16 + 18 + 12 + tw + 18, 104, 232);
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(W) * H * 4, 0);
+
+    const float rad = (static_cast<float>(H) - 3.f) * 0.5f;
+    // Dark charcoal-slate translucent pill with subtle rim (matches XCI Flow dark aesthetic)
+    fillRoundedRect(rgba.data(), W, H, 1.5f, 1.5f, static_cast<float>(W) - 3.f,
+                    static_cast<float>(H) - 3.f, rad, 18, 24, 32, 232);
+    strokeRoundedRect(rgba.data(), W, H, 1.5f, 1.5f, static_cast<float>(W) - 3.f,
+                      static_cast<float>(H) - 3.f, rad, 2.2f, 140, 172, 168, 118);
+
+    // Glowing emerald online dot on left
+    const float dotCx = 25.f;
+    const float dotCy = static_cast<float>(H) * 0.5f;
+    fillCircle(rgba.data(), W, H, dotCx, dotCy, 13.5f, 32, 232, 124, 78);
+    fillCircle(rgba.data(), W, H, dotCx, dotCy, 8.6f, 44, 242, 138, 255);
+    fillCircle(rgba.data(), W, H, dotCx - 2.3f, dotCy - 2.3f, 2.7f, 200, 255, 224, 185);
+
+    // Crisp bold white count on right with tight dark shadow
+    if (m_badgeFont) {
+        const float textX = dotCx + 17.5f;
+        const float textY = static_cast<float>(H) * 0.5f - 0.5f;
+        drawTextRgba(rgba.data(), W, H, m_badgeFont, label, textX + 1.5f, textY + 2.0f, 6, 10, 14, 165, true);
+        drawTextRgba(rgba.data(), W, H, m_badgeFont, label, textX, textY, 248, 252, 255, 255, true);
+    }
+
+    auto tex = std::make_unique<nxui::Texture>();
+    if (!tex->loadFromPixels(gpu, ren, rgba.data(), W, H)) {
+        return nullptr;
+    }
+    BadgeEntry entry;
+    entry.tex = std::move(tex);
+    entry.w = W;
+    entry.h = H;
+    const nxui::Texture* ptr = entry.tex.get();
+    m_nextendoBadges[count] = std::move(entry);
+    outW = W;
+    outH = H;
+    return ptr;
+}
+
+void CartridgeArtCache::invalidateStyle(ArtStyle style) {
+    m_gen.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(m_queueMutex);
+        m_jobs.clear();
+        m_done.clear();
+    }
+    for (auto it = m_entries.begin(); it != m_entries.end();) {
+        if (it->first.style == style) {
+            m_vramUsed = (m_vramUsed >= it->second.bytes) ? (m_vramUsed - it->second.bytes) : 0;
+            it = m_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void CartridgeArtCache::invalidateFallbackCartridges() {
+    for (auto it = m_entries.begin(); it != m_entries.end();) {
+        if (it->first.style == ArtStyle::Cartridge && !it->second.hasRealCover) {
+            m_vramUsed = (m_vramUsed >= it->second.bytes) ? (m_vramUsed - it->second.bytes) : 0;
+            it = m_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void CartridgeArtCache::prefetch(const std::vector<cards::Game>& items, int focusIndex, ArtStyle style) {
+    if (items.empty()) return;
+    const int n = static_cast<int>(items.size());
+    focusIndex = std::clamp(focusIndex, 0, n - 1);
+
+    // Prioritize items within [-6 .. +6] ordered by distance to focusIndex
+    std::vector<std::pair<int, int>> order;
+    order.reserve(13);
+    for (int d = -6; d <= 6; ++d) {
+        const int idx = focusIndex + d;
+        if (idx >= 0 && idx < n) order.push_back({std::abs(d), idx});
+    }
+    std::sort(order.begin(), order.end());
+
+    const int curGen = m_gen.load(std::memory_order_acquire);
+    bool pushed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_queueMutex);
+        for (const auto& [dist, idx] : order) {
+            const cards::Game& g = items[static_cast<std::size_t>(idx)];
+            const CacheKey key{g.id, style};
+            auto& entry = m_entries[key];
+            entry.lastTouch = ++m_touchSerial;
+            if (entry.tex || entry.requested) continue;
+            entry.requested = true;
+            m_jobs.push_back(Job{g, style, dist, curGen});
+            pushed = true;
+        }
+        if (pushed && m_jobs.size() > 1) {
+            std::stable_sort(m_jobs.begin(), m_jobs.end(),
+                             [](const Job& a, const Job& b) { return a.priority < b.priority; });
+        }
+    }
+    if (pushed) m_queueCv.notify_one();
+}
+
+void CartridgeArtCache::evictIfNeeded(std::uint64_t incomingBytes) {
+    while (m_vramUsed + incomingBytes > kVramBudgetBytes && !m_entries.empty()) {
+        auto victim = m_entries.end();
+        for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
+            if (!it->second.tex) continue;
+            if (victim == m_entries.end() || it->second.lastTouch < victim->second.lastTouch) {
+                victim = it;
+            }
+        }
+        if (victim == m_entries.end()) break;
+        m_vramUsed = (m_vramUsed >= victim->second.bytes) ? (m_vramUsed - victim->second.bytes) : 0;
+        m_entries.erase(victim);
+    }
+}
+
+bool CartridgeArtCache::pumpUploads(nxui::GpuDevice& gpu, nxui::Renderer& ren, float nowSec, int maxPerFrame) {
+    bool uploadedAny = false;
+    const int curGen = m_gen.load(std::memory_order_acquire);
+
+    for (int i = 0; i < maxPerFrame; ++i) {
+        Done item;
+        {
+            std::lock_guard<std::mutex> lk(m_queueMutex);
+            if (m_done.empty()) break;
+            item = std::move(m_done.front());
+            m_done.pop_front();
+        }
+        if (item.gen != curGen || item.rgba.empty() || item.w <= 0 || item.h <= 0) continue;
+
+        const CacheKey key{item.id, item.style};
+        const std::uint64_t approxBytes = static_cast<std::uint64_t>(item.w) * item.h * 4ull;
+        evictIfNeeded(approxBytes);
+
+        auto tex = std::make_unique<nxui::Texture>();
+        if (tex->loadFromPixels(gpu, ren, item.rgba.data(), item.w, item.h)) {
+            auto& entry = m_entries[key];
+            if (entry.tex && m_vramUsed >= entry.bytes) m_vramUsed -= entry.bytes;
+            entry.bytes = tex->allocationSize() ? tex->allocationSize() : approxBytes;
+            entry.tex = std::move(tex);
+            entry.arrivedAt = nowSec;
+            entry.lastTouch = ++m_touchSerial;
+            entry.requested = true;
+            entry.hasRealCover = item.hasRealCover;
+            entry.accentColor = item.accentColor;
+            m_vramUsed += entry.bytes;
+            nxui::Texture::noteUploaded();
+            uploadedAny = true;
+        }
+    }
+    return uploadedAny;
+}
+
+const nxui::Texture* CartridgeArtCache::find(std::uint64_t id, ArtStyle style, float nowSec, float& outFade) {
+    const CacheKey key{id, style};
+    auto it = m_entries.find(key);
+    if (it == m_entries.end() || !it->second.tex || !it->second.tex->valid()) {
+        outFade = 0.f;
+        return nullptr;
+    }
+    it->second.lastTouch = ++m_touchSerial;
+    outFade = std::clamp((nowSec - it->second.arrivedAt) / 0.18f, 0.f, 1.f);
+    return it->second.tex.get();
+}
+
+bool CartridgeArtCache::findAccentColor(std::uint64_t id, ArtStyle style, nxui::Color& outColor) const {
+    const CacheKey key{id, style};
+    auto it = m_entries.find(key);
+    if (it == m_entries.end() || !it->second.tex || !it->second.tex->valid()) {
+        return false;
+    }
+    outColor = it->second.accentColor;
+    return true;
+}
+
+// Direct microSD reader for shared VGCB binary cover cache files
+// (sdmc:/atmosphere/vgc_cache/covers/K%016llX.vgcc) — ZERO USB I/O!
+constexpr std::uint32_t kVgcbMagic = 0x56474342u; // 'VGCB'
+constexpr const char* kVgcbDir = "sdmc:/atmosphere/vgc_cache/covers";
+
+#pragma pack(push, 1)
+struct VgcbDiskHeader {
+    std::uint32_t magic;
+    std::uint64_t package_id;
+    std::uint64_t title_id;
+    std::uint8_t  has_real_cover;
+    std::uint8_t  has_real_nacp;
+    std::uint16_t reserved;
+    char          title_name[256];
+    char          publisher[128];
+    char          version[32];
+};
+#pragma pack(pop)
+static_assert(sizeof(VgcbDiskHeader) == 440, "VgcbDiskHeader layout mismatch");
+
+bool loadVgcbCoverFromFile(const std::string& path,
+                           std::vector<std::uint8_t>& outRgba,
+                           int& outW, int& outH) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    VgcbDiskHeader hdr{};
+    if (std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        hdr.magic != kVgcbMagic || hdr.has_real_cover == 0) {
+        std::fclose(f);
+        return false;
+    }
+    constexpr std::size_t kPixelBytes = static_cast<std::size_t>(VGC_V2_COVER_SIZE) * VGC_V2_COVER_SIZE * 4u;
+    std::vector<std::uint8_t> buf(kPixelBytes);
+    const std::size_t rb = std::fread(buf.data(), 1, kPixelBytes, f);
+    std::fclose(f);
+    if (rb != kPixelBytes) return false;
+    outRgba = std::move(buf);
+    outW = VGC_V2_COVER_SIZE;
+    outH = VGC_V2_COVER_SIZE;
+    return true;
+}
+
+bool loadJpegCoverFromFile(const std::string& path,
+                           std::vector<std::uint8_t>& outRgba,
+                           int& outW, int& outH) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto sz = in.tellg();
+    if (sz <= 0 || sz >= (2 * 1024 * 1024)) return false;
+    std::vector<std::uint8_t> encoded(static_cast<std::size_t>(sz));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(encoded.data()), sz)) return false;
+    int iw = 0, ih = 0, chn = 0;
+    if (!stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &chn) ||
+        !nxui::image::sizeAllowed(iw, ih, "xciflow-cart-cache")) {
+        return false;
+    }
+    unsigned char* px = stbi_load_from_memory(
+        encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &chn, 4);
+    if (!px) return false;
+    outRgba.assign(px, px + static_cast<std::size_t>(iw) * ih * 4);
+    outW = iw;
+    outH = ih;
+    stbi_image_free(px);
+    return true;
+}
+
+#pragma pack(push, 1)
+struct VgcbMiniHeader {
+    std::uint32_t magic;
+    std::uint64_t package_id;
+    std::uint64_t title_id;
+    std::uint8_t  has_real_cover;
+};
+#pragma pack(pop)
+static_assert(sizeof(VgcbMiniHeader) == 21, "VgcbMiniHeader layout mismatch");
+
+void buildVgcbTitleIndex(std::unordered_map<std::uint64_t, std::string>& byTid,
+                         std::unordered_map<std::uint64_t, std::string>& byPkg) {
+    DIR* d = opendir(kVgcbDir);
+    if (!d) return;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(d)) != nullptr) {
+        const char* name = ent->d_name;
+        const std::size_t len = std::strlen(name);
+        if (len <= 5 || strcasecmp(name + len - 5, ".vgcc") != 0) continue;
+        std::string fullPath = std::string(kVgcbDir) + "/" + name;
+        FILE* f = std::fopen(fullPath.c_str(), "rb");
+        if (!f) continue;
+        VgcbMiniHeader mini{};
+        const std::size_t rb = std::fread(&mini, 1, sizeof(mini), f);
+        std::fclose(f);
+        if (rb == sizeof(mini) && mini.magic == kVgcbMagic && mini.has_real_cover != 0) {
+            if (mini.title_id != 0) {
+                const std::uint64_t baseTid = mini.title_id & ~0xFFFULL;
+                byTid.emplace(baseTid, fullPath);
+            }
+            if (mini.package_id != 0) {
+                byPkg.emplace(mini.package_id, fullPath);
+            }
+        }
+    }
+    closedir(d);
+}
+
+void CartridgeArtCache::workerLoop() {
+#ifdef __SWITCH__
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
+#endif
+    // Exclusive worker-thread TTF_Font instances (never shared with the main render thread).
+    TTF_Font* fontSmall = !m_fontPath.empty() ? TTF_OpenFont(m_fontPath.c_str(), 12) : nullptr;
+    TTF_Font* fontSwitch = !m_fontPath.empty() ? TTF_OpenFont(m_fontPath.c_str(), 26) : nullptr;
+    TTF_Font* fontCode = !m_fontPath.empty() ? TTF_OpenFont(m_fontPath.c_str(), 17) : nullptr;
+    TTF_Font* fontFallback = !m_fontPath.empty() ? TTF_OpenFont(m_fontPath.c_str(), 20) : nullptr;
+
+    // Lazy one-time microSD index of VGCB covers by base Title ID / package key (~2 ms, zero USB I/O)
+    bool vgcbIndexed = false;
+    std::unordered_map<std::uint64_t, std::string> vgcbByTid;
+    std::unordered_map<std::uint64_t, std::string> vgcbByPkg;
+
+    while (!m_stop.load(std::memory_order_acquire)) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(m_queueMutex);
+            m_queueCv.wait(lk, [this]() {
+                return m_stop.load(std::memory_order_acquire) || !m_jobs.empty();
+            });
+            if (m_stop.load(std::memory_order_acquire)) break;
+            job = std::move(m_jobs.front());
+            m_jobs.pop_front();
+        }
+        if (job.gen != m_gen.load(std::memory_order_acquire)) continue;
+
+        Done done;
+        done.id = job.game.id;
+        done.style = job.style;
+        done.gen = job.gen;
+
+        if (job.style == ArtStyle::Cartridge) {
+            std::vector<std::uint8_t> coverRgba;
+            int cw = 0, ch = 0;
+
+            // 1. In-memory catalog cover (non-blocking try_to_lock)
+            bool gotCover = (m_xci && m_xci->copyCoverRgba(job.game.xciPath, coverRgba, cw, ch));
+
+            // 2. O(1) direct VGCB microSD cover cache via persisted coverKey (raw 256x256 RGBA, zero USB I/O)
+            if (!gotCover && job.game.xciCoverKey != 0) {
+                char vgcbPath[256]{};
+                std::snprintf(vgcbPath, sizeof(vgcbPath), "%s/K%016llX.vgcc",
+                              kVgcbDir, static_cast<unsigned long long>(job.game.xciCoverKey));
+                gotCover = loadVgcbCoverFromFile(vgcbPath, coverRgba, cw, ch);
+            }
+
+            // 3. Shared VGCB microSD cover lookup by Title ID / package key (covers games not in control_cache!)
+            if (!gotCover) {
+                if (!vgcbIndexed) {
+                    vgcbIndexed = true;
+                    buildVgcbTitleIndex(vgcbByTid, vgcbByPkg);
+                }
+                if (job.game.xciTitleId != 0) {
+                    const auto it = vgcbByTid.find(job.game.xciTitleId & ~0xFFFULL);
+                    if (it != vgcbByTid.end()) {
+                        gotCover = loadVgcbCoverFromFile(it->second, coverRgba, cw, ch);
+                    }
+                }
+                if (!gotCover && job.game.xciPackageId != 0) {
+                    const auto it = vgcbByPkg.find(job.game.xciPackageId);
+                    if (it != vgcbByPkg.end()) {
+                        gotCover = loadVgcbCoverFromFile(it->second, coverRgba, cw, ch);
+                    }
+                }
+            }
+
+            // 4. HomeNX control_cache/<TitleID>.jpg fallback
+            if (!gotCover && job.game.xciTitleId != 0) {
+                const std::string jpgPath = std::string(switchu::control_cache::kCacheDir) + "/"
+                    + switchu::control_cache::formatTitleId(job.game.xciTitleId) + ".jpg";
+                gotCover = loadJpegCoverFromFile(jpgPath, coverRgba, cw, ch);
+            }
+
+            // 5. Optional custom .jpg cover in sdmc:/switch/xci_loader/covers/<name>.jpg
+            if (!gotCover && !job.game.name.empty()) {
+                const std::string customJpg = "sdmc:/switch/xci_loader/covers/" + job.game.name + ".jpg";
+                gotCover = loadJpegCoverFromFile(customJpg, coverRgba, cw, ch);
+            }
+
+            done.rgba = bakeCartridgeTexture(job.game, coverRgba, cw, ch,
+                                             fontSmall, fontSwitch, fontCode, fontFallback);
+            done.w = kCartW;
+            done.h = kCartH;
+            done.hasRealCover = gotCover;
+            done.accentColor = (gotCover && !coverRgba.empty())
+                ? extractDominantAccentColor(coverRgba.data(), cw, ch)
+                : nxui::Color(0.16f, 0.56f, 0.90f, 1.f);
+        } else {
+            done.rgba = bakeSquareIconTexture(job.game, fontFallback);
+            done.w = kIconSize;
+            done.h = kIconSize;
+            done.hasRealCover = true;
+            done.accentColor = extractDominantAccentColor(done.rgba.data(), kIconSize, kIconSize);
+        }
+
+        if (!m_stop.load(std::memory_order_acquire) &&
+            done.gen == m_gen.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(m_queueMutex);
+            m_done.push_back(std::move(done));
+        }
+    }
+
+    if (fontFallback) TTF_CloseFont(fontFallback);
+    if (fontCode) TTF_CloseFont(fontCode);
+    if (fontSwitch) TTF_CloseFont(fontSwitch);
+    if (fontSmall) TTF_CloseFont(fontSmall);
+}
+
+} // namespace xciflow

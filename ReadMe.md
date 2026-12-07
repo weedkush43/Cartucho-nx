@@ -1,0 +1,68 @@
+# Cartucho-nx
+
+Copia de **StratosNX CFW** (miguelito5625) con un solo cambio: la animación de inserción de **XCIFlow**. En vez de caer en una base al fondo, sube la parte de arriba de una **Switch OLED edición Splatoon 3**, se abre la tapa del lector, el cartucho entra en vertical por el lector superior como en la consola real, y al encajar hay un clic con brillo verde e "INSERTADO" en la pantalla.
+
+Archivo cambiado: `repohomenx/projects/xciflow/src/CartridgeSlotView.cpp` (y la profundidad de inserción en `FlowCarousel.cpp`).
+
+**Descargas** (se compilan solas en GitHub Actions): [release `ultima`](../../releases/tag/ultima)
+- `CartuchoNX-SD.zip`: todo, para la raíz de la microSD.
+- `CartuchoNX-solo-menu.zip`: solo el menú, para copiar encima de una SD que ya tiene StratosNX.
+
+Créditos: StratosNX CFW (miguelito5625), HomeNX/SwitchU (ad3333m, GPL-3.0), Atmosphère, Hekate, Sphaira. Este repo no incluye el catálogo de enlaces torrent del original.
+
+---
+
+# StratosNX CFW (XCI Loader + HomeNX)
+
+> **[Read in English](ReadMeEN.md)**
+
+**StratosNX CFW** es un paquete CFW personalizado para Nintendo Switch basado en **Atmosphère** y combinado con **HomeNX** (reemplazo del menú HOME) para cargar juegos en formato `.xci` como cartuchos virtuales sin instalarlos, tanto desde microSD como desde unidades USB.
+
+![XCIFlow - Cartuchos virtuales](screenshots/image%20(1).jpg)
+
+---
+
+## Funciones principales
+
+- **XCI Loader NX (Cartucho Virtual):** Montaje directo de archivos `.xci` (incluyendo splits `.xc0`/`.xc1` en FAT32) mediante sysmódulo dedicado y parche `fs.mitm` integrado en Atmosphère (`package3`), sin ocupar espacio adicional instalando el juego.
+- **XCIFlow (HomeNX + XCI Loader):** Interfaz CoverFlow 3D minimalista en reemplazo del menú HOME con tres vistas rápidas (**Cartuchos**, **Apps instaladas** y **Apps NRO**).
+- **Ranura virtual animada y Ambient Glow:** Inserción visual del cartucho con iluminación dinámica según la carátula, caché local de portadas (`VGCB`) en microSD y retorno rápido al menú HOME sin bloqueos de E/S USB.
+- **Soporte USB directo (XCI y Homebrew/Ports):** Lectura de archivos `.xci` desde la carpeta `games/` y ejecución directa de aplicaciones homebrew/NRO ubicadas en una carpeta `switch/` en la raíz de cualquier almacenamiento USB, ideal para ejecutar ports pesados desde USB sin llenar la microSD.
+- **Información en tiempo real:** Barra superior con espacio libre/usado en microSD y USB, estado de red y batería, reloj/fecha, selector de usuario estilo Switch HOME y badges de `Update`, `DLC` y tamaño.
+- **Base de versiones y compatibilidad:** Avisos de actualización mediante `versions_db.tsv`, soporte para cabeceras NACP comprimidas (HOS 20+) y compatibilidad probada en **Horizon OS 23.0.1** con **Atmosphère 1.12.2**.
+
+---
+
+## Capturas
+
+| Inserción en ranura virtual | Apps instaladas | Apps NRO |
+| :---: | :---: | :---: |
+| ![Ranura virtual](screenshots/image%20(2).jpg) | ![Apps instaladas](screenshots/image%20(3).jpg) | ![Apps NRO](screenshots/image%20(4).jpg) |
+
+---
+
+## Instalación rápida
+
+1. Copia el contenido de `SD_card_root/` a la raíz de tu microSD.
+2. Arranca la consola mediante Hekate / Atmosphère (`package3` incluido).
+3. Abre **XCI Loader NX** o utiliza el menú **XCIFlow (HomeNX)** para montar tus `.xci` desde microSD o USB y lanzar tus juegos o homebrew.
+
+---
+
+## Compatibilidad
+
+> [!NOTE]
+> Actualmente, el desarrollo y las pruebas de **StratosNX CFW** se han realizado exclusivamente en **Horizon OS (firmware) 23.0.1** junto con **Atmosphère 1.12.2**. Aunque algunos componentes podrían funcionar en otras versiones del sistema, no se garantiza la estabilidad ni el comportamiento esperado fuera de este entorno probado.
+
+---
+
+## Base del proyecto
+
+- Paquete CFW basado en **Atmosphère**, **Hekate** y **HomeNX / SwitchU**.
+
+---
+
+## Aviso de uso
+
+> [!IMPORTANT]
+> Este proyecto está diseñado exclusivamente para la preservación y ejecución de copias de seguridad en formato `.xci` obtenidas de cartuchos físicos que el usuario posea legítimamente. **StratosNX CFW** no fomenta, promueve ni da soporte a la piratería ni a la distribución o uso de software obtenido de forma no autorizada.

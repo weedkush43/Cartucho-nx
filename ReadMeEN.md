@@ -1,0 +1,54 @@
+# StratosNX CFW (XCI Loader + HomeNX)
+
+> **[Leer en español](ReadMe.md)**
+
+**StratosNX CFW** is a custom Nintendo Switch CFW pack built on **Atmosphère** and combined with **HomeNX** (custom HOME menu replacement) to mount `.xci` games as virtual game cards without installing them, directly from microSD or USB storage.
+
+![XCIFlow - Virtual Game Cards](screenshots/image%20(1).jpg)
+
+---
+
+## Key Features
+
+- **XCI Loader NX (Virtual GameCard):** Direct mounting of `.xci` backups (including FAT32 `.xc0`/`.xc1` splits) through a dedicated sysmodule and `fs.mitm` integration inside Atmosphère (`package3`), avoiding full game installation.
+- **XCIFlow (HomeNX + XCI Loader):** Minimalist 3D CoverFlow HOME menu replacement with three quick tabs (**Cartuchos / Cartridges**, **Apps instaladas / Installed Apps**, and **Apps NRO**).
+- **Animated Virtual Slot & Ambient Glow:** Visual cartridge insertion with cover-driven dynamic lighting, local microSD cover cache (`VGCB`), and fast HOME menu resume without USB I/O freezes.
+- **Direct USB Execution (XCI & Homebrew/Ports):** Stream `.xci` titles from the `games/` folder and launch homebrew/NRO apps directly from a `switch/` folder in the root of any USB storage device—ideal for running large ports from USB without filling up your microSD card.
+- **Live System HUD:** Top bar displaying microSD & USB storage usage, Wi-Fi/battery status, clock/date, Switch-style user selector, and `Update`, `DLC`, and file size badges.
+- **Version Tracking & Compatibility:** Update alerts via `versions_db.tsv`, compressed NACP support (HOS 20+), and tested compatibility on **Horizon OS 23.0.1** with **Atmosphère 1.12.2**.
+
+---
+
+## Screenshots
+
+| Virtual Slot Insertion | Installed Apps | NRO Apps |
+| :---: | :---: | :---: |
+| ![Virtual Slot](screenshots/image%20(2).jpg) | ![Installed Apps](screenshots/image%20(3).jpg) | ![NRO Apps](screenshots/image%20(4).jpg) |
+
+---
+
+## Quick Setup
+
+1. Copy the contents of `SD_card_root/` to the root of your microSD card.
+2. Boot into CFW using Hekate / Atmosphère (pre-patched `package3` included).
+3. Launch **XCI Loader NX** or use **XCIFlow (HomeNX)** to mount `.xci` files from microSD or USB and start your games or homebrew.
+
+---
+
+## Compatibility
+
+> [!NOTE]
+> At this time, **StratosNX CFW** has been developed and verified exclusively on **Horizon OS (firmware) 23.0.1** running **Atmosphère 1.12.2**. While some components may work on other firmware versions, full stability and expected behavior are not guaranteed outside this tested environment.
+
+---
+
+## Project Credits & Base
+
+- Custom CFW pack built on **Atmosphère**, **Hekate**, and **HomeNX / SwitchU**.
+
+---
+
+## Legal Notice
+
+> [!IMPORTANT]
+> This project is intended strictly for backing up, preserving, and loading `.xci` dumps created from physical game cartridges that you legitimately own. **StratosNX CFW** does not condone, encourage, or support piracy or the use of unauthorized software.

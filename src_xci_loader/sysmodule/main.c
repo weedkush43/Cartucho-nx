@@ -1,0 +1,761 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <switch.h>
+
+#include "../common/vgc_core.h"
+#include "../common/vgc_debug.h"
+#include "../common/vgc_usb_state.h"
+#include "../common/vgc_usb_notify.h"
+#include "osd_banner.h"
+#include "net_logger.h"
+
+/* 896 KB de heap interno (ahorra 1.6 MB en System Pool para FW 23.0.1, suficiente para nvdrv:s + OSD 544x104 RGBA4444) */
+#define INNER_HEAP_SIZE 0xE0000
+size_t nx_inner_heap_size = INNER_HEAP_SIZE;
+char   nx_inner_heap[INNER_HEAP_SIZE];
+
+/* Configuracion de libnx para renderizado OSD ligero desde sysmodule */
+u32 __nx_nv_service_type = NvServiceType_System;
+u32 __nx_nv_transfermem_size = 0x40000;
+
+static Result g_pmdmnt_init_rc = 0;
+static Result g_setsys_fw_rc = 0;
+
+void __libnx_initheap(void) {
+    void*  addr = nx_inner_heap;
+    size_t size = nx_inner_heap_size;
+
+    extern void* fake_heap_start;
+    extern void* fake_heap_end;
+    fake_heap_start = addr;
+    fake_heap_end   = (void*)((uintptr_t)addr + size);
+}
+
+void __appInit(void) {
+    Result rc = smInitialize();
+    if (R_FAILED(rc)) {
+        diagAbortWithResult(rc);
+    }
+
+    /* CRITICO en sysmodules libnx: obtener la version real de Horizon OS antes de usar pm:dmnt, vi o nvdrv.
+     * Sin hosversionSet(), hosversionGet() vale 0 y pmdmntGetProcessId() envia el comando pre-5.0.0 (cmd 3 = HookToCreateProcess),
+     * lo que suspende qlaunch y deja pantalla negra permanente. */
+    g_setsys_fw_rc = setsysInitialize();
+    if (R_SUCCEEDED(g_setsys_fw_rc)) {
+        SetSysFirmwareVersion fw;
+        memset(&fw, 0, sizeof(fw));
+        g_setsys_fw_rc = setsysGetFirmwareVersion(&fw);
+        if (R_SUCCEEDED(g_setsys_fw_rc)) {
+            hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+        }
+        setsysExit();
+    }
+
+    rc = fsInitialize();
+    if (R_FAILED(rc)) {
+        diagAbortWithResult(rc);
+    }
+
+    fsdevMountSdmc();
+    g_pmdmnt_init_rc = pmdmntInitialize();
+}
+
+void __appExit(void) {
+    vgcNetLogExit();
+    pmdmntExit();
+    fsdevUnmountAll();
+    fsExit();
+    smExit();
+}
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;                 /* 'VGCM' (0x5647434D) */
+    uint32_t virtual_handle;        /* 0x56474301 */
+    uint64_t secure_offset;         /* Offset absoluto en bytes */
+    uint64_t secure_size;           /* Tamano en bytes */
+    uint64_t title_id;              /* Title ID / Program ID */
+    char     xci_path[512];         /* Ruta al archivo XCI */
+} VgcMountedState;
+
+typedef struct {
+    uint32_t magic;                 /* 'VGCC' (0x56474343) */
+    uint32_t command;               /* 1 = Mount, 2 = Unmount, 3 = Ping, 4 = FastMount (offsets pre-parseados) */
+    char     target_path[512];      /* Ruta objetivo para comando Mount */
+} VgcCommandPacket;
+
+typedef struct {
+    uint32_t magic;                 /* 'VGCC' (0x56474343) */
+    uint32_t command;               /* 4 = FastMount */
+    char     target_path[512];      /* Ruta objetivo */
+    uint64_t secure_offset;         /* Offset absoluto particion secure */
+    uint64_t secure_size;           /* Tamano particion secure */
+    uint64_t title_id;              /* Title ID / Package ID */
+    char     title_name[128];       /* Nombre corto para banner OSD */
+} VgcFastCommandPacket;
+
+typedef struct {
+    uint32_t magic;                 /* 'VGCS' (0x56474353) */
+    uint32_t status;                /* 1 = Mounted, 2 = Unmounted, 0 = Error */
+    uint64_t secure_offset;
+    uint64_t secure_size;
+    uint64_t title_id;
+    char     xci_path[512];
+} VgcStatusPacket;
+#pragma pack(pop)
+
+static VgcContext g_vgc_ctx;
+static bool g_mounted = false;
+static uint32_t g_next_vgc_handle = 0x56474301u;
+
+/* ---------------- Cola FIFO no reentrante de notificaciones nativas del sistema ---------------- */
+#define OSD_QUEUE_CAP 8
+static OsdNotification g_osd_queue[OSD_QUEUE_CAP];
+static uint32_t g_osd_q_head  = 0;
+static uint32_t g_osd_q_tail  = 0;
+static uint32_t g_osd_q_count = 0;
+
+static void vgcOsdEnqueue(const OsdNotification *n) {
+    if (!n) return;
+    if (g_osd_q_count >= OSD_QUEUE_CAP) {
+        /* Descartar el mas antiguo para priorizar los eventos recientes */
+        g_osd_q_head = (g_osd_q_head + 1u) % OSD_QUEUE_CAP;
+        g_osd_q_count--;
+    }
+    g_osd_queue[g_osd_q_tail] = *n;
+    g_osd_q_tail = (g_osd_q_tail + 1u) % OSD_QUEUE_CAP;
+    g_osd_q_count++;
+}
+
+static bool vgcOsdDequeue(OsdNotification *out) {
+    if (!out || g_osd_q_count == 0) return false;
+    *out = g_osd_queue[g_osd_q_head];
+    g_osd_q_head = (g_osd_q_head + 1u) % OSD_QUEUE_CAP;
+    g_osd_q_count--;
+    return true;
+}
+
+static bool vgcOsdHasPending(void) {
+    return g_osd_q_count > 0;
+}
+
+static void vgcOsdEnqueueSimple(OsdNotifyStyle style, const char *title, const char *line1,
+                                uint32_t duration_ms, uint32_t min_hold_ms) {
+    OsdNotification n;
+    memset(&n, 0, sizeof(n));
+    n.style       = style;
+    n.duration_ms = duration_ms;
+    n.min_hold_ms = min_hold_ms;
+    if (title) snprintf(n.title, sizeof(n.title), "%s", title);
+    if (line1) snprintf(n.line1, sizeof(n.line1), "%s", line1);
+    vgcOsdEnqueue(&n);
+}
+
+/* ---------------- Seguimiento interno anti-duplicados de dispositivos USB ---------------- */
+#define USB_TRACK_CAP 8
+typedef struct {
+    bool    active;
+    int32_t if_id;
+    char    last_name[64];
+} UsbTrackedDevice;
+
+static UsbTrackedDevice g_usb_tracked[USB_TRACK_CAP];
+static uint32_t g_usb_last_seq     = 0;
+static uint32_t g_usb_poll_divider = 0;
+
+static int usbFindTracked(int32_t if_id) {
+    for (int i = 0; i < USB_TRACK_CAP; i++) {
+        if (g_usb_tracked[i].active && g_usb_tracked[i].if_id == if_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void usbTrackConnect(int32_t if_id, const char *name) {
+    int idx = usbFindTracked(if_id);
+    if (idx < 0) {
+        for (int i = 0; i < USB_TRACK_CAP; i++) {
+            if (!g_usb_tracked[i].active) { idx = i; break; }
+        }
+    }
+    if (idx < 0) idx = 0;
+    g_usb_tracked[idx].active = true;
+    g_usb_tracked[idx].if_id  = if_id;
+    snprintf(g_usb_tracked[idx].last_name, sizeof(g_usb_tracked[idx].last_name),
+             "%s", (name && name[0]) ? name : "Dispositivo USB");
+}
+
+static bool usbTrackDisconnect(int32_t if_id, char *out_fallback_name, size_t out_sz) {
+    int idx = usbFindTracked(if_id);
+    if (idx < 0) return false;
+    if (out_fallback_name && out_sz > 0) {
+        snprintf(out_fallback_name, out_sz, "%s", g_usb_tracked[idx].last_name);
+    }
+    memset(&g_usb_tracked[idx], 0, sizeof(g_usb_tracked[idx]));
+    return true;
+}
+
+static void handleUsbNotifyEvent(const VgcUsbNotifyEvent *ev) {
+    if (!ev || ev->seq == 0) return;
+
+    const char *dev_name = (ev->device_name[0] != '\0') ? ev->device_name : "Dispositivo USB";
+    const char *fs_name  = (ev->fs_name[0] != '\0') ? ev->fs_name : vgcUsbFsTypeToString(ev->fs_type);
+
+    OsdNotification n;
+    memset(&n, 0, sizeof(n));
+
+    switch (ev->event_type) {
+        case VGC_USB_NOTIFY_CONNECTED_OK: {
+            usbTrackConnect(ev->device_if_id, dev_name);
+            n.style       = OSD_STYLE_USB_OK;
+            n.duration_ms = 5500;
+            n.min_hold_ms = 1800;
+            snprintf(n.title, sizeof(n.title), "USB conectado (%s)", fs_name);
+            snprintf(n.line1, sizeof(n.line1), "%s", dev_name);
+
+            if (ev->space_valid && ev->total_bytes > 0) {
+                char tot_s[24], used_s[24], free_s[24];
+                vgcUsbFormatGb(ev->total_bytes, tot_s, sizeof(tot_s));
+                vgcUsbFormatGb(ev->used_bytes,  used_s, sizeof(used_s));
+                vgcUsbFormatGb(ev->free_bytes,  free_s, sizeof(free_s));
+                snprintf(n.line2, sizeof(n.line2), "Total: %s | Usado: %s | Libre: %s",
+                         tot_s, used_s, free_s);
+                n.show_bar = true;
+                uint64_t pct = (ev->used_bytes <= ev->total_bytes)
+                    ? ((ev->used_bytes * 100ULL + (ev->total_bytes / 2ULL)) / ev->total_bytes)
+                    : 100ULL;
+                if (pct > 100ULL) pct = 100ULL;
+                n.bar_pct = (uint8_t)pct;
+            } else if (ev->total_bytes > 0) {
+                char tot_s[24];
+                vgcUsbFormatGb(ev->total_bytes, tot_s, sizeof(tot_s));
+                snprintf(n.line2, sizeof(n.line2), "Formato: %s | Capacidad: %s", fs_name, tot_s);
+            } else {
+                snprintf(n.line2, sizeof(n.line2), "Dispositivo %s listo para usar.", fs_name);
+            }
+
+            vgcLog("[SYSMODULE][USB-NOTIFY] Conectado OK (seq=%u if=%d): '%s' [%s] %s",
+                   ev->seq, ev->device_if_id, dev_name, fs_name, n.line2);
+            vgcOsdEnqueue(&n);
+            break;
+        }
+
+        case VGC_USB_NOTIFY_UNSUPPORTED_FS: {
+            usbTrackConnect(ev->device_if_id, dev_name);
+            n.style       = OSD_STYLE_USB_ERROR;
+            n.duration_ms = 6000;
+            n.min_hold_ms = 2000;
+            snprintf(n.title, sizeof(n.title), "USB no compatible (%s)", fs_name);
+            snprintf(n.line1, sizeof(n.line1), "%s", dev_name);
+            snprintf(n.line2, sizeof(n.line2), "Formato no compatible. Usa exFAT o NTFS.");
+
+            vgcLog("[SYSMODULE][USB-NOTIFY] Formato no compatible (seq=%u if=%d): '%s' [%s]",
+                   ev->seq, ev->device_if_id, dev_name, fs_name);
+            vgcOsdEnqueue(&n);
+            break;
+        }
+
+        case VGC_USB_NOTIFY_ACCESS_ERROR: {
+            usbTrackConnect(ev->device_if_id, dev_name);
+            n.style       = OSD_STYLE_USB_ERROR;
+            n.duration_ms = 6000;
+            n.min_hold_ms = 2000;
+            snprintf(n.title, sizeof(n.title), "Error de acceso USB (%s)", fs_name);
+            snprintf(n.line1, sizeof(n.line1), "%s", dev_name);
+            snprintf(n.line2, sizeof(n.line2), "No se pudo acceder. Usa exFAT o NTFS.");
+
+            vgcLog("[SYSMODULE][USB-NOTIFY] Error de acceso (seq=%u if=%d): '%s' [%s]",
+                   ev->seq, ev->device_if_id, dev_name, fs_name);
+            vgcOsdEnqueue(&n);
+            break;
+        }
+
+        case VGC_USB_NOTIFY_DISCONNECTED: {
+            char cached_name[64];
+            cached_name[0] = '\0';
+            bool was_tracked = usbTrackDisconnect(ev->device_if_id, cached_name, sizeof(cached_name));
+            if (!was_tracked && ev->device_name[0] == '\0') {
+                /* Evitar notificacion duplicada o fantasma */
+                vgcLog("[SYSMODULE][USB-NOTIFY] Desconexion ignorada (if=%d ya retirado, seq=%u).",
+                       ev->device_if_id, ev->seq);
+                break;
+            }
+            const char *eff_name = (ev->device_name[0] != '\0') ? ev->device_name
+                                 : (cached_name[0] != '\0' ? cached_name : "Dispositivo USB");
+
+            n.style       = OSD_STYLE_USB_EJECT;
+            n.duration_ms = 4000;
+            n.min_hold_ms = 1400;
+            snprintf(n.title, sizeof(n.title), "USB desconectado");
+            snprintf(n.line1, sizeof(n.line1), "%s", eff_name);
+            snprintf(n.line2, sizeof(n.line2), "Dispositivo desconectado.");
+
+            vgcLog("[SYSMODULE][USB-NOTIFY] Desconectado (seq=%u if=%d): '%s'",
+                   ev->seq, ev->device_if_id, eff_name);
+            vgcOsdEnqueue(&n);
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+static void pollUsbNotifyFile(void) {
+    /* Comprobar cada ~100 ms (4 ciclos de 25 ms) con lectura de cabecera de 16 bytes */
+    g_usb_poll_divider++;
+    if ((g_usb_poll_divider & 3u) != 0u) return;
+
+    FILE *f = fopen(VGC_USB_NOTIFY_PATH, "rb");
+    if (!f) return;
+
+    uint32_t hdr[4] = {0, 0, 0, 0};
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+        fclose(f);
+        return;
+    }
+    if (hdr[0] != VGC_USB_NOTIFY_MAGIC || hdr[1] != VGC_USB_NOTIFY_VERSION) {
+        fclose(f);
+        return;
+    }
+
+    const uint32_t latest_seq = hdr[2];
+    if (latest_seq == 0) {
+        /* Reinicio limpio publicado por fs.mitm al iniciar */
+        if (g_usb_last_seq != 0) {
+            g_usb_last_seq = 0;
+            memset(g_usb_tracked, 0, sizeof(g_usb_tracked));
+        }
+        fclose(f);
+        return;
+    }
+
+    if (latest_seq <= g_usb_last_seq) {
+        fclose(f);
+        return;
+    }
+
+    VgcUsbNotifyFile nf;
+    memset(&nf, 0, sizeof(nf));
+    fseek(f, 0, SEEK_SET);
+    size_t rb = fread(&nf, 1, sizeof(nf), f);
+    fclose(f);
+    if (rb != sizeof(nf)) return;
+
+    uint32_t cnt = nf.count;
+    if (cnt > VGC_USB_NOTIFY_RING) cnt = VGC_USB_NOTIFY_RING;
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        const VgcUsbNotifyEvent *ev = &nf.events[i];
+        if (ev->seq == 0 || ev->seq <= g_usb_last_seq) continue;
+        g_usb_last_seq = ev->seq;
+        handleUsbNotifyEvent(ev);
+    }
+    if (nf.latest_seq > g_usb_last_seq) {
+        g_usb_last_seq = nf.latest_seq;
+    }
+}
+
+static void pollCommandFile(void);
+
+static void pollAllEvents(void) {
+    pollCommandFile();
+    pollUsbNotifyFile();
+}
+
+static bool fileExists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static bool removeFileWithRetry(const char *path) {
+    for (int attempt = 0; attempt < 10; attempt++) {
+        if (remove(path) == 0 || !fileExists(path)) {
+            return true;
+        }
+        svcSleepThread(20000000ULL); /* 20 ms */
+    }
+    return !fileExists(path);
+}
+
+static bool writeBinaryFileAtomicWithRetry(const char *tmp_path, const char *dst_path, const void *data, size_t size) {
+    for (int attempt = 0; attempt < 12; attempt++) {
+        FILE *f = fopen(tmp_path, "wb");
+        if (f) {
+            size_t wr = fwrite(data, 1, size, f);
+            fflush(f);
+            fclose(f);
+            if (wr == size) {
+                remove(dst_path);
+                if (rename(tmp_path, dst_path) == 0) {
+                    return true;
+                }
+            }
+            remove(tmp_path);
+        }
+        svcSleepThread(25000000ULL); /* 25 ms */
+    }
+    /* Ultimo respaldo directo si rename fallo por bloqueo persistente */
+    for (int attempt = 0; attempt < 4; attempt++) {
+        FILE *f = fopen(dst_path, "wb");
+        if (f) {
+            size_t wr = fwrite(data, 1, size, f);
+            fflush(f);
+            fclose(f);
+            if (wr == size) {
+                return true;
+            }
+        }
+        svcSleepThread(25000000ULL);
+    }
+    return false;
+}
+
+static void writeBootOkFlag(void) {
+    FILE *f = fopen("sdmc:/atmosphere/vgc_boot_ok.flag", "wb");
+    if (f) {
+        const char *msg = "SYSMODULO XCI LOADER OK\n";
+        fwrite(msg, 1, strlen(msg), f);
+        fflush(f);
+        fclose(f);
+    }
+}
+
+static void writeStatusFile(uint32_t status, uint64_t sec_offset, uint64_t sec_size, uint64_t title_id, const char *xci_path) {
+    VgcStatusPacket pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.magic = 0x56474353;
+    pkt.status = status;
+    pkt.secure_offset = sec_offset;
+    pkt.secure_size = sec_size;
+    pkt.title_id = title_id;
+    if (xci_path) {
+        strncpy(pkt.xci_path, xci_path, sizeof(pkt.xci_path) - 1);
+    }
+    if (!writeBinaryFileAtomicWithRetry("sdmc:/atmosphere/vgc_status.tmp", "sdmc:/atmosphere/vgc_status.bin", &pkt, sizeof(pkt))) {
+        vgcLog("[SYSMODULE][WARN] No se pudo escribir vgc_status.bin tras 12 reintentos (status=%u).", (unsigned)status);
+    }
+}
+
+static void vgcSysmoduleInitNeutralState(void) {
+    Result rc_gpio = gpioInitialize();
+    if (R_SUCCEEDED(rc_gpio)) {
+        GpioPadSession pad;
+        Result rc_pad = gpioOpenSession(&pad, (GpioPadName)15);
+        if (R_SUCCEEDED(rc_pad)) {
+            gpioPadSetDirection(&pad, GpioDirection_Input);
+            vgcLog("[BOOT][HARDWARE] GPIO 15 en modo INPUT (Ranura vacia inicial, sin senal de insercion).");
+            gpioPadClose(&pad);
+        } else {
+            vgcLog("[BOOT][HARDWARE] Aviso: gpioOpenSession(15) devolvio 0x%08X", rc_pad);
+        }
+        gpioExit();
+    } else {
+        vgcLog("[BOOT][HARDWARE] Aviso: gpioInitialize() devolvio 0x%08X", rc_gpio);
+    }
+}
+
+static void vgcSysmoduleKeepHardwareNeutral(const char *reason) {
+    /* Mantener GPIO 15 en estado neutro (INPUT): ns recibe los cambios exclusivamente por
+     * VirtualGameCardEventNotifier (fsp-srv 501) y tocar el pin fisico despierta al driver
+     * Lotus de la ranura vacia pudiendo desincronizar la maquina de 2 estados de ns. */
+    vgcLog("[SYSMODULE] %s (GPIO 15 neutro, sincronizacion pura por fs.mitm).", reason);
+}
+
+static bool writeMountedState(uint32_t virtual_handle, uint64_t sec_offset, uint64_t sec_size, uint64_t title_id, const char *path) {
+    VgcMountedState st;
+    memset(&st, 0, sizeof(st));
+    st.magic = 0x5647434D;
+    st.virtual_handle = virtual_handle;
+    st.secure_offset = sec_offset;
+    st.secure_size = sec_size;
+    st.title_id = title_id;
+
+    size_t i = 0;
+    while (i + 1 < sizeof(st.xci_path) && path[i] != '\0') {
+        st.xci_path[i] = path[i];
+        i++;
+    }
+    st.xci_path[i] = '\0';
+
+    /* Escritura atomica con reintentos para evitar carreras con el hilo watcher de fs.mitm */
+    if (!writeBinaryFileAtomicWithRetry("sdmc:/atmosphere/vgc_mounted.tmp", "sdmc:/atmosphere/vgc_mounted.bin", &st, sizeof(st))) {
+        vgcLog("[SYSMODULE][ERROR] No se pudo escribir vgc_mounted.bin tras 12 reintentos.");
+        return false;
+    }
+    return true;
+}
+
+static void clearMountedState(void) {
+    removeFileWithRetry("sdmc:/atmosphere/vgc_mounted.bin");
+}
+
+static void performCleanEjection(bool wait_for_ns_ack) {
+    const char *ack_path = "sdmc:/atmosphere/vgc_eject_ack.flag";
+    remove(ack_path);
+    clearMountedState();
+    vgcClose(&g_vgc_ctx);
+    g_mounted = false;
+    vgcSysmoduleKeepHardwareNeutral("Expulsion virtual solicitada");
+
+    if (wait_for_ns_ack) {
+        /* Esperar confirmacion real de cierre GameCard FS (ncm::InactivateContentStorage) o IsGameCardInserted->false (max 2000 ms) */
+        bool got_ack = false;
+        uint32_t waited_ms = 0;
+        for (int i = 0; i < 80; i++) {
+            svcSleepThread(25000000ULL); /* 25 ms */
+            waited_ms += 25;
+            if (fileExists(ack_path)) {
+                got_ack = true;
+                break;
+            }
+        }
+        if (got_ack) {
+            vgcLog("[SYSMODULE] Expulsion confirmada por ncm/ns (ACK en %u ms). Esperando estabilizacion qlaunch...", (unsigned)waited_ms);
+            svcSleepThread(200000000ULL); /* 200 ms para InactivateContentMetaDatabase + refresco qlaunch */
+        } else {
+            vgcLog("[SYSMODULE][AVISO] Sin ACK de expulsion tras %u ms; aplicando espera de estabilizacion.", (unsigned)waited_ms);
+            svcSleepThread(600000000ULL); /* 600 ms */
+        }
+        remove(ack_path);
+    }
+}
+
+static void publishMountAndConfirm(const char *xci_path, uint64_t sec_offset, uint64_t sec_size, uint64_t title_id, const char *title_name, bool from_usb) {
+    /* Asignar handle monotonico unico por montaje (0x56474301, 0x56474302, ...) para invalidar caches en ns/ncm/lr */
+    uint32_t vhandle = g_next_vgc_handle++;
+    if (g_next_vgc_handle > 0x5647FFFFu || g_next_vgc_handle < 0x56474301u) {
+        g_next_vgc_handle = 0x56474301u;
+    }
+
+    vgcSysmoduleKeepHardwareNeutral("Publicando montaje virtual");
+
+    if (!writeMountedState(vhandle, sec_offset, sec_size, title_id, xci_path)) {
+        writeStatusFile(0, 0, 0, 0, xci_path);
+        return;
+    }
+    g_mounted = true;
+
+    /* Breve pausa (2 ciclos del watcher de 25 ms de fs.mitm) para detectar vgc_mounted.bin y senalizar a ns */
+    svcSleepThread(50000000ULL); /* 50 ms */
+
+    writeStatusFile(1, sec_offset, sec_size, title_id, xci_path);
+
+    const char *disp_name = (title_name && title_name[0]) ? title_name : xci_path;
+    vgcLog("[SYSMODULE][EXITO] Cartucho virtual montado (%s) h=0x%08X off=0x%llX sz=%llu tid=0x%016llX '%s'",
+           from_usb ? "USB" : "microSD", vhandle, (unsigned long long)sec_offset,
+           (unsigned long long)sec_size, (unsigned long long)title_id, disp_name);
+
+    vgcOsdEnqueueSimple(OSD_STYLE_SUCCESS,
+                        from_usb ? "Cartucho XCI USB montado" : "Cartucho XCI montado",
+                        disp_name, 2400, 1200);
+}
+
+static void handleFastMountRequest(const char *xci_path, uint64_t sec_offset, uint64_t sec_size, uint64_t title_id, const char *title_name) {
+    vgcLog("[SYSMODULE] Recibida peticion FastMount para: %s (off=0x%llX sz=%llu)",
+           xci_path, (unsigned long long)sec_offset, (unsigned long long)sec_size);
+
+    if (g_mounted || fileExists("sdmc:/atmosphere/vgc_mounted.bin")) {
+        vgcLog("[SYSMODULE] Desmontando cartucho virtual previo (handshake limpio con ns/ncm)...");
+        performCleanEjection(true);
+    }
+
+    bool from_usb = vgcIsUsbPath(xci_path);
+    publishMountAndConfirm(xci_path, sec_offset, sec_size, title_id, title_name, from_usb);
+}
+
+static void handleMountRequest(const char *xci_path) {
+    vgcLog("[SYSMODULE] Recibida peticion de montaje para: %s", xci_path);
+
+    if (g_mounted || fileExists("sdmc:/atmosphere/vgc_mounted.bin")) {
+        vgcLog("[SYSMODULE] Desmontando cartucho virtual previo (handshake limpio con ns/ncm)...");
+        performCleanEjection(true);
+    }
+
+    VgcResult res = vgcOpen(&g_vgc_ctx, xci_path);
+    if (res != VGC_OK) {
+        vgcLog("[SYSMODULE][ERROR] Fallo al abrir XCI: %d", res);
+        writeStatusFile(0, 0, 0, 0, xci_path);
+        return;
+    }
+
+    uint64_t sec_offset = 0;
+    uint64_t sec_size = 0;
+    res = vgcGetPartitionInfo(&g_vgc_ctx, VGC_PARTITION_SECURE, &sec_offset, &sec_size);
+    if (res != VGC_OK) {
+        vgcLog("[SYSMODULE][ERROR] Particion secure no encontrada en el XCI: %d", res);
+        vgcClose(&g_vgc_ctx);
+        writeStatusFile(0, 0, 0, 0, xci_path);
+        return;
+    }
+
+    VgcGameMetadata meta;
+    vgcExtractMetadata(&g_vgc_ctx, &meta);
+    bool from_usb = g_vgc_ctx.is_usb;
+
+    /* Cerrar handle local antes de publicar montaje (fs.mitm realiza todo el streaming SD/USB) */
+    vgcClose(&g_vgc_ctx);
+
+    publishMountAndConfirm(xci_path, sec_offset, sec_size, meta.title_id, meta.title_name, from_usb);
+}
+
+static void handleUnmountRequest(void) {
+    vgcLog("[SYSMODULE] Recibida peticion de desmontaje.");
+    if (g_mounted || fileExists("sdmc:/atmosphere/vgc_mounted.bin")) {
+        performCleanEjection(true);
+        writeStatusFile(2, 0, 0, 0, "");
+        vgcLog("[SYSMODULE] Cartucho virtual desmontado.");
+        vgcOsdEnqueueSimple(OSD_STYLE_INFO, "Cartucho XCI expulsado", "Ranura virtual vac\xC3\xAD" "a", 2400, 1200);
+    } else {
+        writeStatusFile(2, 0, 0, 0, "");
+    }
+}
+
+static void pollCommandFile(void) {
+    const char *cmd_path = "sdmc:/atmosphere/vgc_cmd.bin";
+    FILE *f = fopen(cmd_path, "rb");
+    if (!f) return;
+
+    VgcFastCommandPacket pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    size_t read_bytes = fread(&pkt, 1, sizeof(pkt), f);
+    fclose(f);
+    remove(cmd_path);
+
+    if (read_bytes >= sizeof(VgcCommandPacket) && pkt.magic == 0x56474343) {
+        pkt.target_path[sizeof(pkt.target_path) - 1] = '\0';
+        pkt.title_name[sizeof(pkt.title_name) - 1]   = '\0';
+        if (pkt.command == 4 && read_bytes == sizeof(VgcFastCommandPacket) &&
+            pkt.secure_offset >= 0x200 && pkt.secure_size >= 0x10) {
+            handleFastMountRequest(pkt.target_path, pkt.secure_offset, pkt.secure_size, pkt.title_id, pkt.title_name);
+        } else if (pkt.command == 1 || pkt.command == 4) {
+            handleMountRequest(pkt.target_path);
+        } else if (pkt.command == 2) {
+            handleUnmountRequest();
+        } else if (pkt.command == 3) {
+            vgcLog("[SYSMODULE] Ping recibido. SYSMODULO XCI LOADER OK y respondiendo.");
+        }
+    }
+}
+
+static bool isQlaunchRunning(u64 *out_pid) {
+    /* Guardia de seguridad: nunca invocar pmdmntGetProcessId si hosversion < 5.0.0 */
+    if (!hosversionAtLeast(5, 0, 0) || R_FAILED(g_pmdmnt_init_rc)) {
+        return false;
+    }
+    u64 pid = 0;
+    /* Program ID 0x0100000000001000 = qlaunch (Home Menu) */
+    Result rc = pmdmntGetProcessId(&pid, 0x0100000000001000ULL);
+    if (out_pid) *out_pid = pid;
+    /* Un ProcessId real en Horizon OS es un entero pequeno (no un ProgramId de 64 bits) */
+    return R_SUCCEEDED(rc) && pid != 0 && pid < 0x100000ULL;
+}
+
+int main(int argc, char* argv[]) {
+    (void)argc;
+    (void)argv;
+
+    /* Esperar brevemente a que sdmc este completamente disponible en el arranque */
+    for (int i = 0; i < 20; i++) {
+        FILE *tf = fopen("sdmc:/boot.dat", "rb");
+        if (tf) {
+            fclose(tf);
+            break;
+        }
+        fsdevMountSdmc();
+        svcSleepThread(100000000ULL); /* 100 ms */
+    }
+
+    /* 1. Inicializar el archivo unico de log desde el arranque del sistema */
+    u32 hos_ver = hosversionGet();
+    vgcInitBootLogging(VGC_UNIFIED_LOG_PATH);
+    vgcLog("[BOOT][SYSMODULE] Iniciando sysmodulo XCI Loader (TID 4200000000000562, Heap=896KB, HOS=%u.%u.%u, setsys_rc=0x%08X, pmdmnt_rc=0x%08X)...",
+           HOSVER_MAJOR(hos_ver), HOSVER_MINOR(hos_ver), HOSVER_MICRO(hos_ver), g_setsys_fw_rc, g_pmdmnt_init_rc);
+
+    /* 2. Asegurar estado neutro en hardware al arrancar la consola */
+    vgcSysmoduleInitNeutralState();
+
+    /* 3. Limpiar cualquier estado residual de la sesion anterior y escribir flag de boot OK */
+    remove("sdmc:/atmosphere/vgc_mounted.bin");
+    remove("sdmc:/atmosphere/vgc_mounted.tmp");
+    remove("sdmc:/atmosphere/vgc_cmd.bin");
+    remove("sdmc:/atmosphere/vgc_cmd.tmp");
+    remove("sdmc:/atmosphere/vgc_status.bin");
+    remove("sdmc:/atmosphere/vgc_status.tmp");
+    remove("sdmc:/atmosphere/vgc_eject_ack.flag");
+    remove(VGC_USB_NOTIFY_PATH);
+    remove("sdmc:/atmosphere/vgc_usb_notify.tmp");
+    osdUltrahandCleanupTempFiles();
+    memset(g_usb_tracked, 0, sizeof(g_usb_tracked));
+    g_usb_last_seq = 0;
+    writeBootOkFlag();
+
+    vgcLog("[BOOT][OK] SYSMODULO XCI LOADER OK - Servicio cargado correctamente al arranque.");
+    vgcLog("[BOOT][OSD] Esperando a que el Menu Home (qlaunch) este activo para mostrar confirmacion visual...");
+
+    bool osd_shown = false;
+    bool qlaunch_logged = false;
+    uint32_t qlaunch_ready_ms = 0;
+    int osd_attempts = 0;
+
+    while (1) {
+        pollAllEvents();
+
+        if (!osd_shown) {
+            u64 qlaunch_pid = 0;
+            if (isQlaunchRunning(&qlaunch_pid)) {
+                if (!qlaunch_logged) {
+                    qlaunch_logged = true;
+                    vgcLog("[BOOT][OSD] Menu Home (qlaunch) detectado activo (PID=%llu). Esperando 3.5s para mostrar notificacion...", (unsigned long long)qlaunch_pid);
+                }
+                qlaunch_ready_ms += 25;
+                /* Esperar 3.5 s tras qlaunch (y hasta 6.5 s si Ultrahand esta configurado en boot2
+                 * pero su proceso aun no aparece) para notificar limpiamente tras "Ultrahand is started". */
+                bool wait_uh = (qlaunch_ready_ms < 6500) && osdIsUltrahandInstalledOnBoot() &&
+                               !osdIsUltrahandProcessRunning(NULL, NULL);
+                if (qlaunch_ready_ms >= 3500 && !wait_uh) {
+                    osd_attempts++;
+                    vgcLog("[BOOT][OSD] Mostrando notificacion de arranque (intento %d): 'SYSMODULO XCI LOADER OK'", osd_attempts);
+                    OsdNotification boot_n;
+                    memset(&boot_n, 0, sizeof(boot_n));
+                    boot_n.style       = OSD_STYLE_SUCCESS;
+                    boot_n.duration_ms = 4500;
+                    boot_n.min_hold_ms = 2500;
+                    snprintf(boot_n.title, sizeof(boot_n.title), "SYSMODULO XCI LOADER OK");
+                    snprintf(boot_n.line1, sizeof(boot_n.line1), "StratosNX CFW - Virtual GameCard y USB listos");
+                    if (osdShowNotification(&boot_n, pollAllEvents, vgcOsdHasPending)) {
+                        osd_shown = true;
+                        vgcLog("[BOOT][OSD][EXITO] Notificacion 'SYSMODULO XCI LOADER OK' enviada al usuario.");
+                    } else if (osd_attempts >= 5) {
+                        osd_shown = true;
+                        vgcLog("[BOOT][OSD][AVISO] Se agotaron los reintentos de notificacion; el sysmodule continua activo en background.");
+                    } else {
+                        qlaunch_ready_ms = 2500; /* Reintentar en 1 segundo */
+                    }
+                }
+            }
+        } else {
+            /* Despachar cola FIFO de notificaciones nativas (USB conectado/error/desconectado y montaje XCI) */
+            OsdNotification next_n;
+            if (vgcOsdDequeue(&next_n)) {
+                if (!osdShowNotification(&next_n, pollAllEvents, vgcOsdHasPending)) {
+                    /* Breve reintento unico si el display estaba en transicion (ej. cambio dock/portatil) */
+                    svcSleepThread(300000000ULL);
+                    osdShowNotification(&next_n, pollAllEvents, vgcOsdHasPending);
+                }
+            }
+
+            /* Iniciar envio de logs en tiempo real por Wi-Fi tras arrancar qlaunch y cerrar la capa OSD */
+            vgcNetLogPoll();
+        }
+
+        svcSleepThread(25000000ULL); /* 25 ms */
+    }
+
+    vgcCloseLogging();
+    return 0;
+}

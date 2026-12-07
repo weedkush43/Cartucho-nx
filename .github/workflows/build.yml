@@ -1,32 +1,116 @@
-name: Compilar .nro
+name: Cartucho-nx (StratosNX + insercion en el lector superior)
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build:
+  frontend:
     runs-on: ubuntu-latest
-    container: devkitpro/devkita64:latest
+    container: devkitpro/devkita64
+    defaults:
+      run:
+        working-directory: repohomenx
+    env:
+      HOMENX_BUILD: ${{ github.run_number }}
     steps:
+      - name: Cache key
+        id: cache_key
+        working-directory: .
+        run: echo "key=$(date +'%W')" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
-      - name: Dependencias SDL2
+        with:
+          fetch-depth: 1
+
+      - name: Install system dependencies
         run: |
-          dkp-pacman -Sy --noconfirm --needed switch-sdl2 switch-sdl2_image switch-sdl2_ttf || true
-      - name: Compilar
-        run: make -j2
+          apt-get update
+          apt-get -y install curl gcc g++ zip unzip zstd cmake python3
+
+      - name: Set xmake env
+        working-directory: .
+        run: echo "XMAKE_GLOBALDIR=${{ runner.workspace }}/xmake-global" >> "$GITHUB_ENV"
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: branch@dev
+          actions-cache-folder: .xmake-cache-W${{ steps.cache_key.outputs.key }}
+
+      - name: Update xmake repository
+        run: xmake repo -u --root
+
+      - name: Bundle Sphaira (GPL-3, ITotalJustice/sphaira)
+        run: |
+          mkdir -p romfs/bin
+          curl -fsSL -o /tmp/sphaira.zip https://github.com/ITotalJustice/sphaira/releases/download/1.0.8/sphaira.zip
+          unzip -p /tmp/sphaira.zip switch/sphaira/sphaira.nro > romfs/bin/sphaira.nro
+          test -s romfs/bin/sphaira.nro
+
+      - name: Configure frontend (replaces the HOME menu)
+        run: xmake f --yes -p cross -m release -a aarch64 --toolchain=devkita64 -vD --root
+
+      - name: GameTDB index for CardsNX
+        run: |
+          mkdir -p build/cards-romfs
+          python3 tools/make_gametdb_index.py build/cards-romfs/gametdb.tsv || echo "GameTDB index skipped"
+          echo "" > build/cards-romfs/updates.txt
+
+      - name: Build
+        run: |
+          xmake build -vD --root HomeNX-Loader
+          mkdir -p projects/menu/src/generated
+          python3 tools/embed_loader.py build/cross/aarch64/release/HomeNX-Loader.nro projects/menu/src/generated/loader_nro.inc
+          xmake build -vD --root
+
+      - name: Package install layout
+        run: |
+          xmake install -o dist/frontend --root
+          test -d dist/frontend/atmosphere
+          test -d dist/frontend/switch
+          mkdir -p dist/frontend/switch/SwitchU/bin
+          cp build/cross/aarch64/release/HomeNX-Loader.nro dist/frontend/switch/SwitchU/bin/homenx-loader.nro
+          cp romfs/bin/sphaira.nro dist/frontend/switch/SwitchU/bin/sphaira.nro
+          mv dist/frontend/switch/NXToggle/NXToggle.nro dist/frontend/switch/SwitchU/bin/homenx-toggle.nro || true
+          mv "dist/frontend/switch/Homebrew Manager/Homebrew Manager.nro" dist/frontend/switch/SwitchU/bin/homebrew-manager.nro || true
+          mv dist/frontend/switch/CardsNX/CardsNX.nro dist/frontend/switch/SwitchU/bin/cardsnx.nro || true
+          rm -rf dist/frontend/switch/NXToggle dist/frontend/switch/HomeNX-Loader "dist/frontend/switch/Homebrew Manager" dist/frontend/switch/CardsNX
+          mkdir -p dist/frontend/switch/SwitchU/cards
+          cp -r build/cards-romfs/. dist/frontend/switch/SwitchU/cards/
+          echo "StratosNX-XCI cartucho-nx build $HOMENX_BUILD" > dist/frontend/switch/SwitchU/homenx-build.txt
+
+      - name: Build SD card package (StratosNX + new insertion animation)
+        working-directory: .
+        run: |
+          mkdir -p out sd
+          cp -r SD_card_root/. sd/
+          cp -r repohomenx/dist/frontend/. sd/
+          cd repohomenx/dist/frontend && zip -qr "$GITHUB_WORKSPACE/out/CartuchoNX-solo-menu.zip" atmosphere switch
+          cd "$GITHUB_WORKSPACE/sd" && zip -qr "$GITHUB_WORKSPACE/out/CartuchoNX-SD.zip" .
+          ls -la "$GITHUB_WORKSPACE/out"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: CartuchosNX
-          path: CartuchosNX.nro
-      - name: Publicar descarga directa
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ultima
-          name: Cartuchos NX (última versión)
-          body: Descarga CartuchosNX.nro y cópialo a /switch/CartuchosNX/ en la SD.
-          files: CartuchosNX.nro
-          make_latest: true
+          name: CartuchoNX-solo-menu
+          path: out/CartuchoNX-solo-menu.zip
+
+      - name: Publish release "ultima"
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (type gh >/dev/null 2>&1) || (apt-get -y install gh || (curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/gh.gpg && echo "deb [signed-by=/usr/share/keyrings/gh.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/gh.list && apt-get update && apt-get -y install gh))
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          R="$GITHUB_REPOSITORY"
+          gh release view ultima -R "$R" >/dev/null 2>&1 || gh release create ultima -R "$R" --title "Cartucho-nx" --notes "Build automatico." || true
+          gh release edit ultima -R "$R" --title "Cartucho-nx (build $HOMENX_BUILD)" --notes "StratosNX con la animacion de insercion en el lector superior (Switch OLED Splatoon 3). CartuchoNX-SD.zip: todo el paquete para la raiz de la microSD. CartuchoNX-solo-menu.zip: solo el menu, para copiar encima de una SD que ya tiene StratosNX." || true
+          gh release delete-asset ultima CartuchosNX.nro -R "$R" -y || true
+          gh release upload ultima out/CartuchoNX-SD.zip out/CartuchoNX-solo-menu.zip -R "$R" --clobber

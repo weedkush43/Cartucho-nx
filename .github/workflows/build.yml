@@ -34,7 +34,7 @@ jobs:
       - name: Install system dependencies
         run: |
           apt-get update
-          apt-get -y install curl gcc g++ zip unzip zstd cmake python3
+          apt-get -y install curl gcc g++ zip unzip zstd cmake python3 git
 
       - name: Set xmake env
         working-directory: .
